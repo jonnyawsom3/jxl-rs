@@ -46,7 +46,7 @@ use crate::render::stages::Upsample8x;
 use crate::render::{Channels, ChannelsMut, RenderPipeline, RenderPipelineInOutStage};
 use crate::util::sync::{Arc, Mutex, RwLock};
 use crate::util::tracing_wrappers::*;
-use crate::util::{CeilLog2, PerThreadStorage, ShiftRightCeil, Xorshift128Plus, mirror};
+use crate::util::{CeilLog2, ShiftRightCeil, Xorshift128Plus, mirror};
 
 fn upsample_lf_group(
     group: usize,
@@ -205,6 +205,7 @@ impl Frame {
         toc: Toc,
         mut decoder_state: DecoderState,
         frame_counters: (usize, usize),
+        buffer_recycler: Arc<BufferRecycler>,
     ) -> Result<Box<Self>> {
         if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level == 1 {
             decoder_state.lf_frame_was_rendered = false;
@@ -282,8 +283,6 @@ impl Frame {
 
         let num_extra_channels = image_metadata.extra_channel_info.len();
 
-        let group_dim = frame_header.group_dim();
-
         Ok(Box::new(Self {
             #[cfg(test)]
             use_simple_pipeline: decoder_state.use_simple_pipeline,
@@ -301,7 +300,6 @@ impl Frame {
             reference_frame_data,
             lf_frame_data,
             section0_render_up_to_date: false,
-            vardct_buffers: PerThreadStorage::new(VarDctBuffers::new),
             patches: Arc::new(RwLock::new(PatchesDictionary::new(num_extra_channels))),
             splines: Arc::new(RwLock::new(Splines::default())),
             noise: Arc::new(RwLock::new(Noise::default())),
@@ -309,7 +307,7 @@ impl Frame {
             color_correlation_params: Arc::new(RwLock::new(ColorCorrelationParams::default())),
             epf_sigma: Arc::new(RwLock::new(SigmaSource::default())),
             dirty_lf_groups: BTreeSet::new(),
-            buffer_recycler: Arc::new(BufferRecycler::new(group_dim)),
+            buffer_recycler,
             lf_preview_dirty_groups: BTreeSet::new(),
         }))
     }
@@ -348,13 +346,18 @@ impl Frame {
                     self.decoder_state.extra_channel_info().len(),
                     &self.decoder_state.reference_frames[..],
                     self.decoder_state.level5_limits,
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
                 )?;
                 *self.patches.try_write().unwrap() = p;
             }
 
             if self.header.has_splines() {
                 info!("decoding splines");
-                let s = Splines::read(br, self.header.width * self.header.height)?;
+                let s = Splines::read(
+                    br,
+                    self.header.width * self.header.height,
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
+                )?;
                 *self.splines.try_write().unwrap() = s;
             }
 
@@ -378,7 +381,10 @@ impl Frame {
 
             let block_context_map = if self.header.encoding == Encoding::VarDCT {
                 info!("decoding block context map");
-                Some(BlockContextMap::read(br)?)
+                Some(BlockContextMap::read(
+                    br,
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
+                )?)
             } else {
                 None
             };
@@ -417,6 +423,8 @@ impl Frame {
                     br,
                     size_limit,
                     self.decoder_state.level5_limits,
+                    "global modular tree nodes",
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
                 )?)
             } else {
                 None
@@ -489,7 +497,6 @@ impl Frame {
                 splitter_lf.borrow_rect(2, r),
             ];
             let mut quant_lf_view = splitter_hf.quant_lf.borrow_typed_rect::<u8>(r);
-            let mut scratch = lf_global.modular_global.get_scratch_space();
             decode_vardct_lf(
                 group,
                 header,
@@ -503,7 +510,7 @@ impl Frame {
                 &mut quant_lf_view,
                 br,
                 decoder_state.modular_storage(),
-                &mut scratch,
+                lf_global.modular_global.recycler(),
                 decoder_state.level5_limits,
             )?;
         }
@@ -525,7 +532,6 @@ impl Frame {
                 transform_map: splitter_hf.transform_map.borrow_typed_rect::<u8>(r),
                 epf_map: splitter_hf.epf_map.borrow_typed_rect::<u8>(r),
             };
-            let mut scratch = lf_global.modular_global.get_scratch_space();
             decode_hf_metadata(
                 group,
                 header,
@@ -534,7 +540,7 @@ impl Frame {
                 &mut hf_views,
                 br,
                 decoder_state.modular_storage(),
-                &mut scratch,
+                lf_global.modular_global.recycler(),
                 decoder_state.level5_limits,
             )?;
         }
@@ -570,14 +576,23 @@ impl Frame {
                     _ => br.read(coeff_order::NUM_ORDERS)?,
                 } as u32;
                 debug!(used_orders);
-                let coeff_orders = decode_coeff_orders(used_orders, br)?;
+                let coeff_orders = decode_coeff_orders(
+                    used_orders,
+                    br,
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
+                )?;
                 assert_eq!(coeff_orders.len(), 3 * coeff_order::NUM_ORDERS);
                 let num_contexts = num_histograms as usize * block_context_map.num_ac_contexts();
                 info!(
                     "Decoding histograms for pass {} with {} contexts",
                     i, num_contexts
                 );
-                let mut histograms = Histograms::decode(num_contexts, br, true)?;
+                let mut histograms = Histograms::decode(
+                    num_contexts,
+                    br,
+                    true,
+                    &mut self.buffer_recycler.modular_scratch.get().lz77_window,
+                )?;
                 // Pad the context map to avoid index out of bounds in decode_vardct_group (group.rs#L514@752e6a4).
                 let padding = ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT;
                 histograms.resize(num_contexts + padding);
@@ -770,7 +785,7 @@ impl Frame {
             self.lf_image.as_ref().unwrap()
         };
 
-        let mut vardct_buffers = self.vardct_buffers.get();
+        let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
         if self.group_status.channel_status[group][0] == DataStatus::Zero && render_vardct {
             info!("Upsampling LF for group {group}");
             upsample_lf_group(

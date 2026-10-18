@@ -250,6 +250,7 @@ impl QuantizedSpline {
         y_to_x: f32,
         y_to_b: f32,
         area_limit: u64,
+        level5_limits: bool,
     ) -> Result<Spline> {
         let mut result = Spline {
             control_points: Vec::new_with_capacity(self.control_points.len() + 1)?,
@@ -279,7 +280,9 @@ impl QuantizedSpline {
                 current_delta_x.unsigned_abs() as u64 + current_delta_y.unsigned_abs() as u64;
 
             if manhattan_distance > area_limit {
-                return Err(Error::SplinesDistanceTooLarge(
+                return Err(Error::level_limit(
+                    level5_limits,
+                    "spline manhattan distance",
                     manhattan_distance,
                     area_limit,
                 ));
@@ -759,13 +762,16 @@ impl Splines {
             let spline = qspline.dequantize(
                 &self.starting_points[index],
                 self.quantization_adjustment,
-                color_correlation_params.y_to_x_lf(),
-                color_correlation_params.y_to_b_lf(),
+                color_correlation_params.y_to_x(0),
+                color_correlation_params.y_to_b(0),
                 area_limit,
+                level5_limits,
             )?;
             total_estimated_area_reached += spline.estimated_area_reached;
             if total_estimated_area_reached > area_limit {
-                return Err(Error::SplinesAreaTooLarge(
+                return Err(Error::level_limit(
+                    level5_limits,
+                    "spline area",
                     total_estimated_area_reached,
                     area_limit,
                 ));
@@ -833,11 +839,15 @@ impl Splines {
         Ok(())
     }
 
-    #[instrument(level = "debug", skip(br), ret, err)]
-    pub fn read(br: &mut BitReader, num_pixels: u32) -> Result<Splines> {
+    #[instrument(level = "debug", skip(br, lz77_scratch), ret, err)]
+    pub fn read(
+        br: &mut BitReader,
+        num_pixels: u32,
+        lz77_scratch: &mut Vec<u32>,
+    ) -> Result<Splines> {
         trace!(pos = br.total_bits_read());
-        let splines_histograms = Histograms::decode(NUM_SPLINE_CONTEXTS, br, true)?;
-        let mut splines_reader = SymbolReader::new(&splines_histograms, br, None)?;
+        let splines_histograms = Histograms::decode(NUM_SPLINE_CONTEXTS, br, true, lz77_scratch)?;
+        let mut splines_reader = SymbolReader::new(&splines_histograms, br, None, lz77_scratch)?;
         let num_splines = splines_reader
             .read_unsigned(&splines_histograms, br, NUM_SPLINES_CONTEXT)
             .saturating_add(1);
@@ -896,6 +906,7 @@ impl Splines {
                 &mut num_control_points,
             )?);
         }
+        splines_reader.reclaim_lz77_scratch(lz77_scratch);
         splines_reader.check_final_state(&splines_histograms, br)?;
         Ok(Splines {
             quantization_adjustment,
@@ -1502,6 +1513,7 @@ mod test_splines {
                 0.0,
                 1.0,
                 area_limit(2u64 << 30, false),
+                false,
             )?;
             assert_eq!(
                 got_dequantized.control_points.len(),
@@ -1951,7 +1963,7 @@ mod test_splines {
                 true,
             )
             .unwrap_err();
-        assert!(matches!(err, Error::SplinesAreaTooLarge(..)));
+        assert!(matches!(err, Error::LevelLimitExceeded { .. }));
 
         splines.initialize_draw_cache(
             1 << 15,

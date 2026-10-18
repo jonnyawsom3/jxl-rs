@@ -12,7 +12,7 @@ use modular::{FullModularImage, ModularStorage, Tree};
 use quant_weights::DequantMatrices;
 use quantizer::{LfQuantFactors, QuantizerParams};
 
-use crate::api::{JxlDecoderOptions, JxlParallelRunner};
+use crate::api::{AlphaMode, JxlDecoderOptions, JxlParallelRunner};
 use crate::entropy_coding::decode::Histograms;
 use crate::error::Result;
 use crate::features::epf::SigmaSource;
@@ -26,7 +26,6 @@ use crate::headers::permutation::Permutation;
 use crate::headers::toc::Toc;
 use crate::image::{BufferRecycler, Image, Rect};
 use crate::render::buffer_splitter::{OutputChannelRef, OutputChannelSplitter};
-use crate::util::PerThreadStorage;
 use crate::util::sync::{Arc, Mutex, RwLock};
 use crate::util::tracing_wrappers::*;
 
@@ -41,6 +40,8 @@ pub mod modular;
 mod quant_weights;
 pub mod quantizer;
 pub mod render;
+
+pub(crate) use group::VarDctBuffers;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Section {
@@ -127,7 +128,7 @@ pub struct DecoderState {
     #[cfg(test)]
     pub allow_16bit_modular_buffers: bool,
     pub high_precision: bool,
-    pub premultiply_output: bool,
+    pub alpha_mode: AlphaMode,
     pub adjust_orientation: bool,
     pub level5_limits: bool,
     pub sample_limit: Option<usize>,
@@ -170,7 +171,7 @@ impl DecoderState {
             #[cfg(test)]
             allow_16bit_modular_buffers: !options.test_options.disable_16bit_modular_buffers,
             high_precision: options.high_precision,
-            premultiply_output: options.premultiply_output,
+            alpha_mode: options.alpha_mode,
             adjust_orientation: options.adjust_orientation,
             level5_limits,
             sample_limit: options.sample_limit,
@@ -324,8 +325,6 @@ pub struct Frame {
     reference_frame_data: Option<Vec<Image<f32>>>,
     lf_frame_data: Option<[Image<f32>; 3]>,
     section0_render_up_to_date: bool,
-    /// Reusable buffers for VarDCT group decoding.
-    vardct_buffers: PerThreadStorage<group::VarDctBuffers>,
     group_status: GroupStatus,
     patches: Arc<RwLock<PatchesDictionary>>,
     splines: Arc<RwLock<Splines>>,

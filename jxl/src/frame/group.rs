@@ -28,33 +28,38 @@ use crate::{BLOCK_DIM, BLOCK_SIZE, GROUP_DIM};
 const LF_BUFFER_SIZE: usize = 32 * 32;
 
 /// Reusable buffers for VarDCT group decoding to avoid repeated allocations.
-pub struct VarDctBuffers {
-    pub scratch: Vec<f32>,
-    pub transform_buffer: [Vec<f32>; 3],
+pub(crate) struct VarDctBuffers {
+    pub(super) scratch: Vec<f32>,
+    pub(super) transform_buffer: [Vec<f32>; 3],
     /// Coefficient storage for single-pass decoding (when hf_coefficients is None)
-    pub coeffs_storage: Vec<CacheLine>,
-    pub num_nzeros_storage: Vec<[u8; 32]>,
-    pub lf_upsample_bufs: Option<(RowBuffer, RowBuffer, usize)>,
+    pub(super) coeffs_storage: Vec<CacheLine>,
+    pub(super) num_nzeros_storage: Vec<[u8; 32]>,
+    pub(super) lf_upsample_bufs: Option<(RowBuffer, RowBuffer, usize)>,
+    pub(super) lz77_windows: Vec<Vec<u32>>,
 }
 
 impl VarDctBuffers {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             scratch: vec![],
             transform_buffer: [vec![], vec![], vec![]],
             coeffs_storage: vec![],
             num_nzeros_storage: vec![],
             lf_upsample_bufs: None,
+            lz77_windows: vec![],
         }
     }
 
-    pub fn ensure_num_nzeros(&mut self, num_passes: usize) {
+    pub(super) fn ensure_num_nzeros(&mut self, num_passes: usize) {
         let needed = num_passes * 3;
         self.num_nzeros_storage.clear();
         self.num_nzeros_storage.resize(needed, [0u8; 32]);
+        if self.lz77_windows.len() < num_passes {
+            self.lz77_windows.resize_with(num_passes, Vec::new);
+        }
     }
 
-    pub fn ensure_allocated(&mut self) -> Result<()> {
+    pub(super) fn ensure_allocated(&mut self) -> Result<()> {
         if !self.scratch.is_empty() {
             return Ok(());
         }
@@ -81,9 +86,7 @@ fn get_single_pass_coeffs<'a>(
     if coeffs_storage.len() < needed_cache_lines {
         coeffs_storage.resize(needed_cache_lines, CacheLine::default());
     }
-    let mut c = CoeffsMut::from_cachelines(&mut coeffs_storage[..], use_i16, num_coeffs);
-    c.zero(num_coeffs);
-    c
+    CoeffsMut::from_cachelines(&mut coeffs_storage[..], use_i16, num_coeffs)
 }
 
 #[inline]
@@ -100,15 +103,15 @@ fn predict_num_nonzeros(nzeros_row: &[u8; 32], bx: usize, by: usize) -> usize {
 #[inline(always)]
 fn adjust_quant_bias<D: SimdDescriptor>(
     d: D,
-    c: usize,
     quant_i: D::I32Vec,
-    biases: &[f32; 4],
+    bias_c: f32,
+    bias_num: f32,
 ) -> D::F32Vec {
     let quant = quant_i.as_f32();
-    let adjusted = quant - D::F32Vec::splat(d, biases[3]) / quant;
+    let adjusted = quant - D::F32Vec::splat(d, bias_num) / quant;
     D::I32Vec::splat(d, 2)
         .gt(quant_i.abs())
-        .if_then_else_f32(quant_i.as_f32() * D::F32Vec::splat(d, biases[c]), adjusted)
+        .if_then_else_f32(quant_i.as_f32() * D::F32Vec::splat(d, bias_c), adjusted)
 }
 
 pub trait CoeffStorage: Sized {
@@ -144,6 +147,46 @@ enum CoeffsMut<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn decode_channel_coeffs_ans_no_lz77<T: CoeffStorage, const LOG_NUM_BLOCKS: usize>(
+    current_coeffs: &mut [T],
+    permutation: &Permutation,
+    histo_offset: usize,
+    shift: u32,
+    mut prev: usize,
+    nonzeros: &mut usize,
+    reader: &mut SymbolReader,
+    histograms: &Histograms,
+    ans: &crate::entropy_coding::ans::AnsCodes,
+    br: &mut BitReader,
+) {
+    let num_blocks = 1usize << LOG_NUM_BLOCKS;
+    let num_coeffs = 64usize << LOG_NUM_BLOCKS;
+    assert!(permutation.len() >= num_coeffs);
+    assert!(*nonzeros > 0 && *nonzeros <= 63usize << LOG_NUM_BLOCKS);
+    let mut nz = *nonzeros;
+    let mut nz_ctx = histo_offset + COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
+    for k in num_blocks..num_coeffs {
+        let ctx = nz_ctx + COEFF_FREQ_CONTEXT[k >> LOG_NUM_BLOCKS] + prev;
+        let cluster = histograms.map_context_to_cluster(ctx);
+        let token = reader.read_token_ans_no_lz77(ans, br, cluster);
+        if token == 0 {
+            prev = 0;
+            continue;
+        }
+        let coeff = unpack_signed(histograms.uint(cluster).read(token, br)) << shift;
+        let coeff_index = permutation[k] as usize;
+        current_coeffs[coeff_index].add_coeff(coeff);
+        nz -= 1;
+        if nz == 0 {
+            break;
+        }
+        prev = 1;
+        nz_ctx = histo_offset + COEFF_NUM_NONZERO_CONTEXT[((nz - 1) >> LOG_NUM_BLOCKS) + 1];
+    }
+    *nonzeros = nz;
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn decode_channel_coeffs<T: CoeffStorage>(
     current_coeffs: &mut [T],
@@ -158,6 +201,9 @@ fn decode_channel_coeffs<T: CoeffStorage>(
     histograms: &Histograms,
     br: &mut BitReader,
 ) -> Result<(), Error> {
+    if nonzeros == 0 {
+        return Ok(());
+    }
     // Asserting once lets the compiler elide the bounds check on
     // `permutation[k]` inside the loop given `k < num_coeffs`.
     assert!(permutation.len() >= num_coeffs);
@@ -165,32 +211,34 @@ fn decode_channel_coeffs<T: CoeffStorage>(
     if !reader.has_lz77() {
         match histograms.codes() {
             Codes::Ans(ans) => {
-                for k in num_blocks..num_coeffs {
-                    if nonzeros == 0 {
-                        break;
-                    }
-                    let ctx =
-                        histo_offset + zero_density_context(nonzeros, k, log_num_blocks, prev);
-                    let cluster = histograms.map_context_to_cluster(ctx);
-                    let token = reader.read_token_ans_no_lz77(ans, br, cluster);
-                    if token == 0 {
-                        prev = 0;
-                        continue;
-                    }
-                    let coeff = unpack_signed(histograms.uint(cluster).read(token, br)) << shift;
-                    prev = 1;
-                    nonzeros -= 1;
-                    let coeff_index = permutation[k] as usize;
-                    current_coeffs[coeff_index].add_coeff(coeff);
+                macro_rules! dispatch_ans {
+                    ($($l:literal),*) => {
+                        match log_num_blocks {
+                            $(
+                                $l => decode_channel_coeffs_ans_no_lz77::<T, $l>(
+                                    current_coeffs,
+                                    permutation,
+                                    histo_offset,
+                                    shift,
+                                    prev,
+                                    &mut nonzeros,
+                                    reader,
+                                    histograms,
+                                    ans,
+                                    br,
+                                ),
+                            )*
+                            _ => unreachable!(),
+                        }
+                    };
                 }
+                dispatch_ans!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
             }
             Codes::Huffman(hc) => {
+                let mut nz_ctx =
+                    histo_offset + COEFF_NUM_NONZERO_CONTEXT[nonzeros.shrc(log_num_blocks) & 63];
                 for k in num_blocks..num_coeffs {
-                    if nonzeros == 0 {
-                        break;
-                    }
-                    let ctx =
-                        histo_offset + zero_density_context(nonzeros, k, log_num_blocks, prev);
+                    let ctx = nz_ctx + COEFF_FREQ_CONTEXT[(k >> log_num_blocks) & 63] + prev;
                     let cluster = histograms.map_context_to_cluster(ctx);
                     let token = reader.read_token_huffman_no_lz77(hc, br, cluster);
                     if token == 0 {
@@ -198,28 +246,36 @@ fn decode_channel_coeffs<T: CoeffStorage>(
                         continue;
                     }
                     let coeff = unpack_signed(histograms.uint(cluster).read(token, br)) << shift;
-                    prev = 1;
-                    nonzeros -= 1;
                     let coeff_index = permutation[k] as usize;
                     current_coeffs[coeff_index].add_coeff(coeff);
+                    nonzeros -= 1;
+                    if nonzeros == 0 {
+                        break;
+                    }
+                    prev = 1;
+                    nz_ctx = histo_offset
+                        + COEFF_NUM_NONZERO_CONTEXT[nonzeros.shrc(log_num_blocks) & 63];
                 }
             }
         }
     } else {
+        let mut nz_ctx =
+            histo_offset + COEFF_NUM_NONZERO_CONTEXT[nonzeros.shrc(log_num_blocks) & 63];
         for k in num_blocks..num_coeffs {
-            if nonzeros == 0 {
-                break;
-            }
-            let ctx = histo_offset + zero_density_context(nonzeros, k, log_num_blocks, prev);
+            let ctx = nz_ctx + COEFF_FREQ_CONTEXT[(k >> log_num_blocks) & 63] + prev;
             let coeff = reader.read_signed_inline(histograms, br, ctx) << shift;
             if coeff == 0 {
                 prev = 0;
                 continue;
             }
-            prev = 1;
-            nonzeros -= 1;
             let coeff_index = permutation[k] as usize;
             current_coeffs[coeff_index].add_coeff(coeff);
+            nonzeros -= 1;
+            if nonzeros == 0 {
+                break;
+            }
+            prev = 1;
+            nz_ctx = histo_offset + COEFF_NUM_NONZERO_CONTEXT[nonzeros.shrc(log_num_blocks) & 63];
         }
     }
     if nonzeros != 0 {
@@ -243,18 +299,11 @@ impl<'a> CoeffsMut<'a> {
         }
     }
 
-    fn zero(&mut self, num_coeffs: usize) {
+    #[inline(always)]
+    fn zero_channel(&mut self, c: usize, num_coeffs: usize) {
         match self {
-            Self::I32(c_arr) => {
-                c_arr[0][..num_coeffs].fill(0);
-                c_arr[1][..num_coeffs].fill(0);
-                c_arr[2][..num_coeffs].fill(0);
-            }
-            Self::I16(c_arr) => {
-                c_arr[0][..num_coeffs].fill(0);
-                c_arr[1][..num_coeffs].fill(0);
-                c_arr[2][..num_coeffs].fill(0);
-            }
+            Self::I32(c_arr) => c_arr[c][..num_coeffs].fill(0),
+            Self::I16(c_arr) => c_arr[c][..num_coeffs].fill(0),
         }
     }
 
@@ -305,41 +354,104 @@ impl<'a> CoeffsMut<'a> {
     }
 }
 
+#[inline(always)]
+fn dequant_channel<D: SimdDescriptor, S: CoeffStorage>(
+    d: D,
+    scaled_dequant: f32,
+    dequant_matrix: &[f32],
+    (bias_c, bias_num): (f32, f32),
+    qblock_c: &[S],
+    cfl: Option<(f32, &[f32])>,
+    block_c: &mut [f32],
+) {
+    let dm_mul = D::F32Vec::splat(d, scaled_dequant);
+    if let Some((cc_mul, block_y)) = cfl {
+        let cc_vec = D::F32Vec::splat(d, cc_mul);
+        for k in (0..dequant_matrix.len()).step_by(D::F32Vec::LEN) {
+            let mul = D::F32Vec::load(d, &dequant_matrix[k..]) * dm_mul;
+            let quantized = S::load_simd(qblock_c, d, k);
+            let dequant_c = adjust_quant_bias(d, quantized, bias_c, bias_num) * mul;
+            let dequant_y = D::F32Vec::load(d, &block_y[k..]);
+            cc_vec
+                .mul_add(dequant_y, dequant_c)
+                .store(&mut block_c[k..]);
+        }
+    } else {
+        for k in (0..dequant_matrix.len()).step_by(D::F32Vec::LEN) {
+            let mul = D::F32Vec::load(d, &dequant_matrix[k..]) * dm_mul;
+            let quantized = S::load_simd(qblock_c, d, k);
+            let dequant = adjust_quant_bias(d, quantized, bias_c, bias_num) * mul;
+            dequant.store(&mut block_c[k..]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn dequant_lane<D: SimdDescriptor, S: CoeffStorage>(
+fn dequant_block_impl<D: SimdDescriptor, S: CoeffStorage>(
     d: D,
-    scaled_dequant_x: f32,
     scaled_dequant_y: f32,
-    scaled_dequant_b: f32,
-    dequant_matrices: &[f32],
-    size: usize,
-    k: usize,
+    x_dm_multiplier: f32,
+    b_dm_multiplier: f32,
     x_cc_mul: f32,
     b_cc_mul: f32,
+    size: usize,
+    matrices: &[f32],
     biases: &[f32; 4],
-    qblock: &[&[S]; 3],
+    qb: &[&[S]; 3],
+    offset: usize,
     block: &mut [Vec<f32>; 3],
+    active: [bool; 3],
+    nz: [usize; 3],
+    dc_only: [bool; 3],
 ) {
-    let x_mul = D::F32Vec::load(d, &dequant_matrices[k..]) * D::F32Vec::splat(d, scaled_dequant_x);
-    let y_mul =
-        D::F32Vec::load(d, &dequant_matrices[size + k..]) * D::F32Vec::splat(d, scaled_dequant_y);
-    let b_mul = D::F32Vec::load(d, &dequant_matrices[2 * size + k..])
-        * D::F32Vec::splat(d, scaled_dequant_b);
+    let [block_x, block_y, block_b] = block;
 
-    let quantized_x = S::load_simd(qblock[0], d, k);
-    let quantized_y = S::load_simd(qblock[1], d, k);
-    let quantized_b = S::load_simd(qblock[2], d, k);
+    // Channel 1 (Y)
+    if nz[1] > 0 {
+        dequant_channel(
+            d,
+            scaled_dequant_y,
+            &matrices[size..2 * size],
+            (biases[1], biases[3]),
+            &qb[1][offset..],
+            None,
+            block_y,
+        );
+    } else if !dc_only[1] {
+        block_y[..size].fill(0.0);
+    }
 
-    let dequant_x_cc = adjust_quant_bias(d, 0, quantized_x, biases) * x_mul;
-    let dequant_y = adjust_quant_bias(d, 1, quantized_y, biases) * y_mul;
-    let dequant_b_cc = adjust_quant_bias(d, 2, quantized_b, biases) * b_mul;
-
-    let dequant_x = D::F32Vec::splat(d, x_cc_mul).mul_add(dequant_y, dequant_x_cc);
-    let dequant_b = D::F32Vec::splat(d, b_cc_mul).mul_add(dequant_y, dequant_b_cc);
-    dequant_x.store(&mut block[0][k..]);
-    dequant_y.store(&mut block[1][k..]);
-    dequant_b.store(&mut block[2][k..]);
+    // Channels 0 (X) and 2 (B)
+    for (c, block_c, dm_mul, cc_mul) in [
+        (0, block_x, x_dm_multiplier, x_cc_mul),
+        (2, block_b, b_dm_multiplier, b_cc_mul),
+    ] {
+        if !active[c] || dc_only[c] {
+            continue;
+        }
+        let has_cfl = nz[1] > 0 && cc_mul != 0.0;
+        if nz[c] == 0 {
+            if has_cfl {
+                let cc_vec = D::F32Vec::splat(d, cc_mul);
+                for k in (0..size).step_by(D::F32Vec::LEN) {
+                    (D::F32Vec::load(d, &block_y[k..]) * cc_vec).store(&mut block_c[k..]);
+                }
+            } else {
+                block_c[..size].fill(0.0);
+            }
+        } else {
+            dequant_channel(
+                d,
+                scaled_dequant_y * dm_mul,
+                &matrices[c * size..(c + 1) * size],
+                (biases[c], biases[3]),
+                &qb[c][offset..],
+                has_cfl.then(|| (cc_mul, &block_y[..size])),
+                block_c,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,66 +467,72 @@ fn dequant_block<D: SimdDescriptor>(
     b_cc_mul: f32,
     size: usize,
     dequant_matrices: &DequantMatrices,
-    covered_blocks: usize,
     biases: &[f32; 4],
     coeffs: &CoeffsMut,
     offset: usize,
     block: &mut [Vec<f32>; 3],
+    active: [bool; 3],
+    nz: [usize; 3],
+    dc_only: [bool; 3],
 ) {
     let scaled_dequant_y = inv_global_scale / (quant as f32);
-
-    let scaled_dequant_x = scaled_dequant_y * x_dm_multiplier;
-    let scaled_dequant_b = scaled_dequant_y * b_dm_multiplier;
-
     let matrices = dequant_matrices.matrix(hf_type, 0);
 
     assert!(BLOCK_SIZE.is_multiple_of(D::F32Vec::LEN));
     match coeffs {
         CoeffsMut::I32(qb) => {
-            let qb_slices = [&qb[0][offset..], &qb[1][offset..], &qb[2][offset..]];
-            for k in (0..covered_blocks * BLOCK_SIZE).step_by(D::F32Vec::LEN) {
-                dequant_lane(
-                    d,
-                    scaled_dequant_x,
-                    scaled_dequant_y,
-                    scaled_dequant_b,
-                    matrices,
-                    size,
-                    k,
-                    x_cc_mul,
-                    b_cc_mul,
-                    biases,
-                    &qb_slices,
-                    block,
-                );
-            }
+            let qb_refs = [&qb[0][..], &qb[1][..], &qb[2][..]];
+            dequant_block_impl(
+                d,
+                scaled_dequant_y,
+                x_dm_multiplier,
+                b_dm_multiplier,
+                x_cc_mul,
+                b_cc_mul,
+                size,
+                matrices,
+                biases,
+                &qb_refs,
+                offset,
+                block,
+                active,
+                nz,
+                dc_only,
+            );
         }
         CoeffsMut::I16(qb) => {
-            let qb_slices = [&qb[0][offset..], &qb[1][offset..], &qb[2][offset..]];
-            for k in (0..covered_blocks * BLOCK_SIZE).step_by(D::F32Vec::LEN) {
-                dequant_lane(
-                    d,
-                    scaled_dequant_x,
-                    scaled_dequant_y,
-                    scaled_dequant_b,
-                    matrices,
-                    size,
-                    k,
-                    x_cc_mul,
-                    b_cc_mul,
-                    biases,
-                    &qb_slices,
-                    block,
-                );
-            }
+            let qb_refs = [&qb[0][..], &qb[1][..], &qb[2][..]];
+            dequant_block_impl(
+                d,
+                scaled_dequant_y,
+                x_dm_multiplier,
+                b_dm_multiplier,
+                x_cc_mul,
+                b_cc_mul,
+                size,
+                matrices,
+                biases,
+                &qb_refs,
+                offset,
+                block,
+                active,
+                nz,
+                dc_only,
+            );
         }
     }
 }
 
 #[inline(always)]
-fn copy_lf_rows<const XS: usize>(lf: &mut [f32], rect: &ImageRect<f32>, ys: usize) {
+fn copy_lf_rows<const XS: usize>(
+    lf: &mut [f32],
+    rect: &ImageRect<f32>,
+    x0: usize,
+    y0: usize,
+    ys: usize,
+) {
     for (y, dst) in lf.chunks_exact_mut(XS).take(ys).enumerate() {
-        dst.copy_from_slice(&rect.row(y)[..XS]);
+        dst.copy_from_slice(&rect.row(y0 + y)[x0..x0 + XS]);
     }
 }
 
@@ -457,48 +575,50 @@ fn dequant_and_transform_to_pixels<D: SimdDescriptor>(
     coeffs: &CoeffsMut,
     offset: usize,
     dequant_matrices: &DequantMatrices,
+    nz: [usize; 3],
 ) -> Result<(), Error> {
-    for b in transform_buffer.iter_mut() {
-        if b.len() < num_coeffs {
-            b.resize(num_coeffs, 0.0);
+    let active = [
+        (sbx[0] << hshift[0]) == bx && (sby[0] << vshift[0]) == by,
+        (sbx[1] << hshift[1]) == bx && (sby[1] << vshift[1]) == by,
+        (sbx[2] << hshift[2]) == bx && (sby[2] << vshift[2]) == by,
+    ];
+    let dc_only = [
+        num_blocks == 1 && nz[0] == 0 && (nz[1] == 0 || x_cc_mul == 0.0),
+        num_blocks == 1 && nz[1] == 0,
+        num_blocks == 1 && nz[2] == 0 && (nz[1] == 0 || b_cc_mul == 0.0),
+    ];
+    if !dc_only[0] || !dc_only[1] || !dc_only[2] {
+        for (c, b) in transform_buffer.iter_mut().enumerate() {
+            if active[c] && !dc_only[c] && b.len() < num_coeffs {
+                b.resize(num_coeffs, 0.0);
+            }
         }
+        dequant_block::<D>(
+            d,
+            transform_type,
+            inv_global_scale,
+            raw_quant,
+            x_dm_multiplier,
+            b_dm_multiplier,
+            x_cc_mul,
+            b_cc_mul,
+            num_coeffs,
+            dequant_matrices,
+            quant_biases,
+            coeffs,
+            offset,
+            transform_buffer,
+            active,
+            nz,
+            dc_only,
+        );
     }
-    dequant_block::<D>(
-        d,
-        transform_type,
-        inv_global_scale,
-        raw_quant,
-        x_dm_multiplier,
-        b_dm_multiplier,
-        x_cc_mul,
-        b_cc_mul,
-        num_coeffs,
-        dequant_matrices,
-        num_blocks,
-        quant_biases,
-        coeffs,
-        offset,
-        transform_buffer,
-    );
     let xs = covered_blocks_x(transform_type) as usize;
     let ys = covered_blocks_y(transform_type) as usize;
     for c in [1, 0, 2] {
-        if (sbx[c] << hshift[c]) != bx || (sby[c] << vshift[c] != by) {
+        if !active[c] {
             continue;
         }
-        let lf = &mut scratch[..];
-        let rect = &lf_rects[c];
-        match (xs, ys) {
-            (1, 1) => lf[0] = rect.row(0)[0],
-            (1, _) => copy_lf_rows::<1>(lf, rect, ys),
-            (2, _) => copy_lf_rows::<2>(lf, rect, ys),
-            (4, _) => copy_lf_rows::<4>(lf, rect, ys),
-            (8, _) => copy_lf_rows::<8>(lf, rect, ys),
-            (16, _) => copy_lf_rows::<16>(lf, rect, ys),
-            (32, _) => copy_lf_rows::<32>(lf, rect, ys),
-            _ => unreachable!(),
-        }
-        transform_to_pixels(transform_type, lf, &mut transform_buffer[c]);
         let downsampled_rect = Rect {
             origin: (
                 block_rect.origin.0 >> hshift[c],
@@ -506,6 +626,34 @@ fn dequant_and_transform_to_pixels<D: SimdDescriptor>(
             ),
             size: block_rect.size,
         };
+        if dc_only[c] {
+            let dc = lf_rects[c].row(sby[c])[sbx[c]];
+            let mut output_rect = pixels[c].get_rect_mut(downsampled_rect);
+            let row_val = [dc; 8];
+            for i in 0..8 {
+                output_rect.row(i)[..8].copy_from_slice(&row_val);
+            }
+            continue;
+        }
+        let lf = &mut scratch[..];
+        let rect = &lf_rects[c];
+        let x0 = sbx[c];
+        let y0 = sby[c];
+        match (xs, ys) {
+            (1, 1) => lf[0] = rect.row(y0)[x0],
+            (1, _) => copy_lf_rows::<1>(lf, rect, x0, y0, ys),
+            (2, _) => copy_lf_rows::<2>(lf, rect, x0, y0, ys),
+            (4, _) => copy_lf_rows::<4>(lf, rect, x0, y0, ys),
+            (8, _) => copy_lf_rows::<8>(lf, rect, x0, y0, ys),
+            (16, _) => copy_lf_rows::<16>(lf, rect, x0, y0, ys),
+            (32, _) => copy_lf_rows::<32>(lf, rect, x0, y0, ys),
+            _ => unreachable!(),
+        }
+        let tb = &mut transform_buffer[c][..];
+        d.call(
+            #[inline(always)]
+            |d| transform_to_pixels_impl(d, transform_type, lf, tb),
+        );
         let mut output_rect = pixels[c].get_rect_mut(downsampled_rect);
         let h = downsampled_rect.size.1;
         let src = &transform_buffer[c];
@@ -551,6 +699,7 @@ simd_function!(
         coeffs: &CoeffsMut,
         offset: usize,
         dequant_matrices: &DequantMatrices,
+        nz: [usize; 3],
     ) -> Result<(), Error> {
         dequant_and_transform_to_pixels(
             d,
@@ -578,6 +727,7 @@ simd_function!(
             coeffs,
             offset,
             dequant_matrices,
+            nz,
         )
     }
 );
@@ -598,6 +748,7 @@ impl<'a, 'b> PassInfo<'a, 'b> {
         pass: usize,
         br: &'a mut BitReader<'b>,
         num_nzeros: &'a mut [[u8; 32]; 3],
+        lz77_window: &mut Vec<u32>,
     ) -> Result<Self> {
         let num_histo_bits = hf_global.num_histograms.ceil_log2();
         debug!(?pass);
@@ -617,6 +768,7 @@ impl<'a, 'b> PassInfo<'a, 'b> {
             &hf_global.passes[pass].histograms,
             br,
             None,
+            lz77_window,
         )?);
         let shift = if pass < frame_header.passes.shift.len() {
             frame_header.passes.shift[pass]
@@ -661,7 +813,10 @@ pub fn decode_vardct_group(
     let mut pass_info = passes
         .iter_mut()
         .zip(pass_chunks)
-        .map(|((pass, br), nz)| PassInfo::new(hf_global, frame_header, *pass, br, nz))
+        .zip(buffers.lz77_windows.iter_mut())
+        .map(|(((pass, br), nz), lz77_window)| {
+            PassInfo::new(hf_global, frame_header, *pass, br, nz, lz77_window)
+        })
         .collect::<Result<SmallVec<_, 4>>>()?;
 
     let scratch = &mut buffers.scratch;
@@ -716,26 +871,53 @@ pub fn decode_vardct_group(
         frame_header.vshift(2),
     ];
 
+    let lf_rects = {
+        // Subsampled LF image is at the top-left corner of each LF group.
+        let lfgx = block_group_rect.origin.0 >> log_group_dim;
+        let lfgy = block_group_rect.origin.1 >> log_group_dim;
+        let lfbx = lfgx << log_group_dim;
+        let lfby = lfgy << log_group_dim;
+
+        let lf_area: [Rect; 3] = core::array::from_fn(|i| Rect {
+            origin: (
+                lfbx + ((block_group_rect.origin.0 - lfbx) >> hshift[i]),
+                lfby + ((block_group_rect.origin.1 - lfby) >> vshift[i]),
+            ),
+            size: (
+                block_group_rect.size.0 >> hshift[i],
+                block_group_rect.size.1 >> vshift[i],
+            ),
+        });
+        [
+            lf_image[0].get_rect(lf_area[0]),
+            lf_image[1].get_rect(lf_area[1]),
+            lf_image[2].get_rect(lf_area[2]),
+        ]
+    };
+
     for by in 0..block_group_rect.size.1 {
         let sby = [by >> vshift[0], by >> vshift[1], by >> vshift[2]];
         let ty = by / COLOR_TILE_DIM_IN_BLOCKS;
 
         let row_cmap_x = ytox_map.row(ty);
         let row_cmap_b = ytob_map.row(ty);
+        let row_raw_quant = raw_quant_map.row(by);
+        let row_quant_lf = quant_lf_rect.row(by);
+        let row_transform = transform_map.row(by);
 
         for bx in 0..block_group_rect.size.0 {
-            let sbx = [bx >> hshift[0], bx >> hshift[1], bx >> hshift[2]];
-            let tx = bx / COLOR_TILE_DIM_IN_BLOCKS;
-            let x_cc_mul = color_correlation_params.y_to_x(row_cmap_x[tx] as i32);
-            let b_cc_mul = color_correlation_params.y_to_b(row_cmap_b[tx] as i32);
-            let raw_quant = raw_quant_map.row(by)[bx] as u32;
-            let quant_lf = quant_lf_rect.row(by)[bx] as usize;
-            let raw_transform_id = transform_map.row(by)[bx];
+            let raw_transform_id = row_transform[bx];
             let transform_id = raw_transform_id & 127;
             let is_first_block = raw_transform_id >= 128;
             if !is_first_block {
                 continue;
             }
+            let sbx = [bx >> hshift[0], bx >> hshift[1], bx >> hshift[2]];
+            let tx = bx / COLOR_TILE_DIM_IN_BLOCKS;
+            let x_cc_mul = color_correlation_params.y_to_x(row_cmap_x[tx] as i32);
+            let b_cc_mul = color_correlation_params.y_to_b(row_cmap_b[tx] as i32);
+            let raw_quant = row_raw_quant[bx] as u32;
+            let quant_lf = row_quant_lf[bx] as usize;
             let transform_type = HfTransformType::from_usize(transform_id as usize)
                 .ok_or(Error::InvalidVarDCTTransform(transform_id as usize))?;
             let cx = covered_blocks_x(transform_type) as usize;
@@ -747,30 +929,15 @@ pub fn decode_vardct_group(
                 size: block_size,
             };
 
-            let lf_rects = {
-                // Subsampled LF image is at the top-left corner of each LF group.
-                let lfgx = block_group_rect.origin.0 >> log_group_dim;
-                let lfgy = block_group_rect.origin.1 >> log_group_dim;
-                let lfbx = lfgx << log_group_dim;
-                let lfby = lfgy << log_group_dim;
-
-                let lf_area: [Rect; 3] = core::array::from_fn(|i| Rect {
-                    origin: (
-                        lfbx + ((block_group_rect.origin.0 - lfbx + bx) >> hshift[i]),
-                        lfby + ((block_group_rect.origin.1 - lfby + by) >> vshift[i]),
-                    ),
-                    size: (cx, cy),
-                });
-                [
-                    lf_image[0].get_rect(lf_area[0]),
-                    lf_image[1].get_rect(lf_area[1]),
-                    lf_image[2].get_rect(lf_area[2]),
-                ]
-            };
-
             let num_blocks = cx * cy;
             let num_coeffs = num_blocks * BLOCK_SIZE;
             let log_num_blocks = num_blocks.ilog2() as usize;
+
+            let active = [
+                (sbx[0] << hshift[0]) == bx && (sby[0] << vshift[0]) == by,
+                (sbx[1] << hshift[1]) == bx && (sby[1] << vshift[1]) == by,
+                (sbx[2] << hshift[2]) == bx && (sby[2] << vshift[2]) == by,
+            ];
 
             let (mut coeffs, offset) = match &mut locked_coeffs {
                 Some(locked) => (
@@ -782,6 +949,8 @@ pub fn decode_vardct_group(
                     0,
                 ),
             };
+
+            let mut block_nonzeros = if is_multi_pass { [1; 3] } else { [0; 3] };
 
             for PassInfo {
                 histogram_index,
@@ -796,7 +965,7 @@ pub fn decode_vardct_group(
                 let pass_info = &hf_global.passes[*pass];
                 let context_offset = *histogram_index * block_context_map.num_ac_contexts();
                 for c in [1, 0, 2] {
-                    if (sbx[c] << hshift[c]) != bx || (sby[c] << vshift[c] != by) {
+                    if !active[c] {
                         continue;
                     }
                     trace!(
@@ -823,6 +992,13 @@ pub fn decode_vardct_group(
                     }
                     let val = nonzeros.shrc(log_num_blocks) as u8;
                     num_nzeros[c][sbx[c]..sbx[c] + cx].fill(val);
+                    if nonzeros == 0 {
+                        continue;
+                    }
+                    if !is_multi_pass && block_nonzeros[c] == 0 {
+                        coeffs.zero_channel(c, num_coeffs);
+                    }
+                    block_nonzeros[c] += nonzeros;
                     let histo_offset = block_context_map.zero_density_context_offset(block_context)
                         + context_offset;
                     let permutation = &pass_info.coeff_orders[shape_id * 3 + c];
@@ -869,6 +1045,7 @@ pub fn decode_vardct_group(
                     &coeffs,
                     offset,
                     dequant_matrices,
+                    block_nonzeros,
                 )?;
             }
             if is_multi_pass {
@@ -876,13 +1053,16 @@ pub fn decode_vardct_group(
             }
         }
     }
-    for PassInfo {
-        pass, br, reader, ..
-    } in pass_info.iter_mut()
+    for (
+        PassInfo {
+            pass, br, reader, ..
+        },
+        lz77_window,
+    ) in pass_info.iter_mut().zip(buffers.lz77_windows.iter_mut())
     {
-        std::mem::take(reader)
-            .unwrap()
-            .check_final_state(&hf_global.passes[*pass].histograms, br)?;
+        let mut reader = std::mem::take(reader).unwrap();
+        reader.reclaim_lz77_scratch(lz77_window);
+        reader.check_final_state(&hf_global.passes[*pass].histograms, br)?;
     }
     Ok(())
 }
@@ -955,36 +1135,40 @@ mod test {
         let mut block_i32 = [vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]];
         let mut block_i16 = [vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]];
 
-        for k in 0..64 {
-            dequant_lane(
-                d,
-                1.0,
-                1.0,
-                1.0,
-                &dequant_matrices,
-                64,
-                k,
-                0.0,
-                0.0,
-                &biases,
-                &q_i32,
-                &mut block_i32,
-            );
-            dequant_lane(
-                d,
-                1.0,
-                1.0,
-                1.0,
-                &dequant_matrices,
-                64,
-                k,
-                0.0,
-                0.0,
-                &biases,
-                &q_i16,
-                &mut block_i16,
-            );
-        }
+        dequant_block_impl(
+            d,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            64,
+            &dequant_matrices,
+            &biases,
+            &q_i32,
+            0,
+            &mut block_i32,
+            [true; 3],
+            [64; 3],
+            [false; 3],
+        );
+        dequant_block_impl(
+            d,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            64,
+            &dequant_matrices,
+            &biases,
+            &q_i16,
+            0,
+            &mut block_i16,
+            [true; 3],
+            [64; 3],
+            [false; 3],
+        );
 
         for c in 0..3 {
             for i in 0..64 {
