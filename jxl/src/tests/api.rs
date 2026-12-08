@@ -7,7 +7,8 @@ use std::path::Path;
 
 use crate::api::{
     AlphaMode, Event, JxlAuxBoxType, JxlBytesNeeded, JxlColorType, JxlDataFormat, JxlDecoder,
-    JxlDecoderOptions, JxlPixelFormat, JxlProgressiveStatus, JxlTransferFunction, VisibleFrameInfo,
+    JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat, JxlProgressiveStatus, JxlTransferFunction,
+    VisibleFrameInfo,
 };
 use crate::error::Error;
 use crate::image::{Image, ImageDataType};
@@ -1828,8 +1829,13 @@ fn test_decoder_reset() {
                         bufs = None;
                     }
                     Ok(Event::NeedMoreInput { .. }) => {
-                        if do_flush && let Some(ref mut b) = bufs {
-                            let _ = decoder.flush_pixels(&mut as_output_buffers(b), None);
+                        if do_flush
+                            && let Some(ref mut b) = bufs
+                            && decoder
+                                .flush_pixels(&mut as_output_buffers(b), None)
+                                .is_err()
+                        {
+                            break;
                         }
                         if remaining.is_empty() {
                             break;
@@ -2129,4 +2135,46 @@ fn test_progressive_status_and_bytes_needed() {
     let prog = std::fs::read("resources/test/conformance_test_images/progressive.jxl").unwrap();
     let chunked = wrap_with_jxlp_chunks(&prog, &[0, 50, 200, 600, 1500]);
     assert!(check_progressive_stepping(&chunked, false).len() >= 3);
+}
+
+/// Noise is sent on every render of a group, but a flush does not send Modular channels that
+/// have not been decoded yet. Here channel 2 is missing at the flush, so the group stays pending
+/// and the next render sends its noise again, which used to trip an assertion in
+/// `InputBuffer::set_buffer`.
+#[test]
+fn test_fuzzer_partial_render_resends_noise() {
+    let data = include_bytes!("../../tests/testdata/partial_render_resend_noise.jxl");
+    let _ = decode::<f32>(
+        data,
+        DecodeParams {
+            chunk_size: 1,
+            do_flush: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn test_cropped_reference_only_post_ct_flush() {
+    let data: &[u8] = include_bytes!("../../tests/testdata/cropped_reference_only_post_ct.jxl");
+    for use_simple_pipeline in [false, true] {
+        let mut input = data;
+        let mut options = JxlDecoderOptions::default();
+        options.test_options.use_simple_pipeline = use_simple_pipeline;
+        let mut dec = JxlDecoder::new(options);
+        assert_eq!(
+            dec.process(&mut input, None, None).unwrap(),
+            Event::BasicInfo
+        );
+
+        let mut raw = vec![0u8; 64 * 64 * 3 * 4]; // 64x64 RGB f32
+        let mut bufs = [JxlOutputBuffer::new(&mut raw, 64, 64 * 3 * 4)];
+        assert!(matches!(
+            dec.process(&mut input, Some(&mut bufs), None),
+            Ok(Event::NeedMoreInput { .. })
+        ));
+
+        assert!(!dec.flush_pixels(&mut bufs, None).unwrap());
+        assert!(!dec.flush_pixels(&mut bufs, None).unwrap());
+    }
 }
