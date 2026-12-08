@@ -7,7 +7,7 @@
 #![allow(clippy::type_complexity)]
 #![allow(clippy::erasing_op)]
 #![allow(clippy::identity_op)]
-use jxl_simd::{F32SimdVec, SimdDescriptor};
+use jxl_simd::{F32SimdVec, FixedStridedF32Mut, SimdDescriptor};
 
 use crate::*;
 
@@ -52,6 +52,27 @@ pub(super) fn do_idct_4<D: SimdDescriptor>(
     v1.store_array(&mut data[1 * stride]);
     v2.store_array(&mut data[2 * stride]);
     v3.store_array(&mut data[3 * stride]);
+}
+
+#[inline(always)]
+pub(super) fn do_idct_4_to_out<D: SimdDescriptor>(
+    d: D,
+    data: &[<D::F32Vec as F32SimdVec>::UnderlyingArray],
+    stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    assert!(data.len() > 3 * stride);
+    let mut v0 = D::F32Vec::load_array(d, &data[0 * stride]);
+    let mut v1 = D::F32Vec::load_array(d, &data[1 * stride]);
+    let mut v2 = D::F32Vec::load_array(d, &data[2 * stride]);
+    let mut v3 = D::F32Vec::load_array(d, &data[3 * stride]);
+    (v0, v1, v2, v3) = idct_4(d, v0, v1, v2, v3);
+    let mut out = FixedStridedF32Mut::<D, 4>::new(out, out_stride);
+    out.store_row::<0>(v0);
+    out.store_row::<1>(v1);
+    out.store_row::<2>(v2);
+    out.store_row::<3>(v3);
 }
 
 #[inline(always)]
@@ -102,4 +123,26 @@ pub(super) fn do_idct_4_trh<D: SimdDescriptor>(
     v1.store_array(&mut data[row_stride * 1]);
     v2.store_array(&mut data[row_stride * 2]);
     v3.store_array(&mut data[row_stride * 3]);
+}
+
+#[inline(always)]
+pub(super) fn do_idct_4_trh_to_out<D: SimdDescriptor>(
+    d: D,
+    data: &[<D::F32Vec as F32SimdVec>::UnderlyingArray],
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    let row_stride = 2 / D::F32Vec::LEN;
+    assert!(data.len() > 3 * row_stride);
+    const { assert!(2usize.is_multiple_of(D::F32Vec::LEN)) };
+    let mut v0 = D::F32Vec::load_array(d, &data[row_stride * 0]);
+    let mut v1 = D::F32Vec::load_array(d, &data[row_stride * 2]);
+    let mut v2 = D::F32Vec::load_array(d, &data[row_stride * 1]);
+    let mut v3 = D::F32Vec::load_array(d, &data[row_stride * 3]);
+    (v0, v1, v2, v3) = idct_4(d, v0, v1, v2, v3);
+    let mut out = FixedStridedF32Mut::<D, 4>::new(out, out_stride);
+    out.store_row::<0>(v0);
+    out.store_row::<1>(v1);
+    out.store_row::<2>(v2);
+    out.store_row::<3>(v3);
 }

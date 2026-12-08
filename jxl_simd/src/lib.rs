@@ -231,6 +231,28 @@ pub trait F32SimdVec:
     /// `data[stride * i]` for i = 0..Self::LEN.
     fn transpose_square(d: Self::Descriptor, data: &mut [Self::UnderlyingArray], stride: usize);
 
+    /// Transposes two disjoint Self::LEN x Self::LEN matrices `a` and `b`
+    /// (each with row stride `stride`) and swaps their contents.
+    #[inline(always)]
+    fn transpose_square_swap(
+        d: Self::Descriptor,
+        a: &mut [Self::UnderlyingArray],
+        b: &mut [Self::UnderlyingArray],
+        stride: usize,
+    ) {
+        Self::transpose_square(d, a, stride);
+        Self::transpose_square(d, b, stride);
+        assert!(stride > 0);
+        let end = (Self::LEN - 1) * stride + 1;
+        assert!(end <= a.len() && end <= b.len());
+        for (ra, rb) in a[..end].chunks_mut(stride).zip(b[..end].chunks_mut(stride)) {
+            let va = Self::load_array(d, &ra[0]);
+            let vb = Self::load_array(d, &rb[0]);
+            vb.store_array(&mut ra[0]);
+            va.store_array(&mut rb[0]);
+        }
+    }
+
     /// Loads f16 values (stored as u16 bit patterns) and converts them to f32.
     /// Uses hardware conversion instructions when available (F16C on x86, NEON fp16 on ARM).
     /// Requires `mem.len() >= Self::LEN` or it will panic.
@@ -675,6 +697,331 @@ macro_rules! impl_i16_array_interface {
 
 pub(crate) use impl_i16_array_interface;
 
+#[cold]
+#[inline(never)]
+fn strided_bounds_fail() -> ! {
+    panic!("strided slice bounds check failed");
+}
+
+/// A mutable strided view over `ROWS` rows of `D::F32Vec::LEN` elements separated by `stride`
+/// elements. Bounds are checked once on construction and row indices are checked at compile time.
+pub struct FixedStridedF32Mut<'a, D: SimdDescriptor, const ROWS: usize> {
+    ptr: *mut f32,
+    stride: usize,
+    _marker: std::marker::PhantomData<(&'a mut [f32], D)>,
+}
+
+impl<'a, D: SimdDescriptor, const ROWS: usize> FixedStridedF32Mut<'a, D, ROWS> {
+    #[inline(always)]
+    pub fn new(out: &'a mut [f32], stride: usize) -> Self {
+        const { assert!(ROWS > 0) };
+        let ok = stride >= D::F32Vec::LEN
+            && (ROWS - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(D::F32Vec::LEN))
+                .is_some_and(|req| out.len() >= req);
+        if !ok {
+            strided_bounds_fail();
+        }
+        Self {
+            ptr: out.as_mut_ptr(),
+            stride,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_row<const ROW: usize>(&mut self, v: D::F32Vec) {
+        const { assert!(ROW < ROWS) };
+        // SAFETY: `ROW < ROWS` is verified at compile time, and `Self::new` verified that
+        // `(ROWS - 1) * self.stride + D::F32Vec::LEN <= out.len()` without overflow, so
+        // `ROW * self.stride + D::F32Vec::LEN <= out.len()`. `&mut self` guarantees exclusive
+        // access to `out`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.add(ROW * self.stride), D::F32Vec::LEN)
+        };
+        v.store(dst);
+    }
+}
+
+/// A double-ended iterator over `rows` disjoint mutable slices of length `D::F32Vec::LEN`,
+/// separated by `stride >= D::F32Vec::LEN` elements.
+pub struct StridedRowsMut<'a, D: SimdDescriptor> {
+    front: *mut f32,
+    back: *mut f32,
+    stride: usize,
+    remaining: usize,
+    _marker: std::marker::PhantomData<(&'a mut [f32], D)>,
+}
+
+impl<'a, D: SimdDescriptor> StridedRowsMut<'a, D> {
+    #[inline(always)]
+    pub fn new(out: &'a mut [f32], stride: usize, rows: usize) -> Self {
+        if rows == 0 {
+            return Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            };
+        }
+        let Some(last_off) = (rows - 1).checked_mul(stride) else {
+            strided_bounds_fail();
+        };
+        let ok = stride >= D::F32Vec::LEN
+            && last_off
+                .checked_add(D::F32Vec::LEN)
+                .is_some_and(|req| out.len() >= req);
+        if !ok {
+            strided_bounds_fail();
+        }
+        let front = out.as_mut_ptr();
+        // SAFETY: `last_off + D::F32Vec::LEN <= out.len()`, so `front.add(last_off)` is within
+        // the same allocated object `out`.
+        let back = unsafe { front.add(last_off) };
+        Self {
+            front,
+            back,
+            stride,
+            remaining: rows,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn split_at(self, mid: usize) -> (Self, Self) {
+        if mid > self.remaining {
+            strided_bounds_fail();
+        }
+        let right_len = self.remaining - mid;
+        let left = if mid == 0 {
+            Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride: self.stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            }
+        } else {
+            // SAFETY: `mid - 1 < self.remaining`, so row `mid - 1` lies within the validated
+            // `out` slice.
+            let left_back = unsafe { self.front.add((mid - 1) * self.stride) };
+            Self {
+                front: self.front,
+                back: left_back,
+                stride: self.stride,
+                remaining: mid,
+                _marker: std::marker::PhantomData,
+            }
+        };
+        let right = if right_len == 0 {
+            Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride: self.stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            }
+        } else {
+            // SAFETY: `mid < self.remaining`, so row `mid` lies within the validated `out` slice.
+            let right_front = unsafe { self.front.add(mid * self.stride) };
+            Self {
+                front: right_front,
+                back: self.back,
+                stride: self.stride,
+                remaining: right_len,
+                _marker: std::marker::PhantomData,
+            }
+        };
+        (left, right)
+    }
+}
+
+impl<'a, D: SimdDescriptor> Iterator for StridedRowsMut<'a, D> {
+    type Item = &'a mut [f32];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let ptr = self.front;
+        self.front = self.front.wrapping_add(self.stride);
+        self.remaining -= 1;
+        // SAFETY: `self.remaining > 0` guarantees `ptr` points to a validated, unyielded row of
+        // `D::F32Vec::LEN` elements within `out`. Because `stride >= D::F32Vec::LEN` and each row
+        // is yielded at most once from either end, all yielded slices are strictly disjoint.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, D::F32Vec::LEN) })
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, D: SimdDescriptor> DoubleEndedIterator for StridedRowsMut<'a, D> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let ptr = self.back;
+        self.back = self.back.wrapping_sub(self.stride);
+        self.remaining -= 1;
+        // SAFETY: `self.remaining > 0` guarantees `ptr` points to a validated, unyielded row of
+        // `D::F32Vec::LEN` elements within `out`. Because `stride >= D::F32Vec::LEN` and each row
+        // is yielded at most once from either end, all yielded slices are strictly disjoint.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, D::F32Vec::LEN) })
+    }
+}
+
+impl<'a, D: SimdDescriptor> ExactSizeIterator for StridedRowsMut<'a, D> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+/// A double-ended iterator over `rows` immutable slices of length `D::F32Vec::LEN`,
+/// separated by `stride >= D::F32Vec::LEN` elements.
+pub struct StridedRows<'a, D: SimdDescriptor> {
+    front: *const f32,
+    back: *const f32,
+    stride: usize,
+    remaining: usize,
+    _marker: std::marker::PhantomData<(&'a [f32], D)>,
+}
+
+impl<'a, D: SimdDescriptor> StridedRows<'a, D> {
+    #[inline(always)]
+    pub fn new(src: &'a [f32], stride: usize, rows: usize) -> Self {
+        if rows == 0 {
+            return Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            };
+        }
+        let Some(last_off) = (rows - 1).checked_mul(stride) else {
+            strided_bounds_fail();
+        };
+        let ok = stride >= D::F32Vec::LEN
+            && last_off
+                .checked_add(D::F32Vec::LEN)
+                .is_some_and(|req| src.len() >= req);
+        if !ok {
+            strided_bounds_fail();
+        }
+        let front = src.as_ptr();
+        // SAFETY: `last_off + D::F32Vec::LEN <= src.len()`, so `front.add(last_off)` is within
+        // the same allocated object `src`.
+        let back = unsafe { front.add(last_off) };
+        Self {
+            front,
+            back,
+            stride,
+            remaining: rows,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn split_at(self, mid: usize) -> (Self, Self) {
+        if mid > self.remaining {
+            strided_bounds_fail();
+        }
+        let right_len = self.remaining - mid;
+        let left = if mid == 0 {
+            Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride: self.stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            }
+        } else {
+            // SAFETY: `mid - 1 < self.remaining`, so row `mid - 1` lies within the validated
+            // `src` slice.
+            let left_back = unsafe { self.front.add((mid - 1) * self.stride) };
+            Self {
+                front: self.front,
+                back: left_back,
+                stride: self.stride,
+                remaining: mid,
+                _marker: std::marker::PhantomData,
+            }
+        };
+        let right = if right_len == 0 {
+            Self {
+                front: std::ptr::NonNull::dangling().as_ptr(),
+                back: std::ptr::NonNull::dangling().as_ptr(),
+                stride: self.stride,
+                remaining: 0,
+                _marker: std::marker::PhantomData,
+            }
+        } else {
+            // SAFETY: `mid < self.remaining`, so row `mid` lies within the validated `src` slice.
+            let right_front = unsafe { self.front.add(mid * self.stride) };
+            Self {
+                front: right_front,
+                back: self.back,
+                stride: self.stride,
+                remaining: right_len,
+                _marker: std::marker::PhantomData,
+            }
+        };
+        (left, right)
+    }
+}
+
+impl<'a, D: SimdDescriptor> Iterator for StridedRows<'a, D> {
+    type Item = &'a [f32];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let ptr = self.front;
+        self.front = self.front.wrapping_add(self.stride);
+        self.remaining -= 1;
+        // SAFETY: `self.remaining > 0` guarantees `ptr` points to a validated row of
+        // `D::F32Vec::LEN` elements within the shared `src` slice.
+        Some(unsafe { std::slice::from_raw_parts(ptr, D::F32Vec::LEN) })
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a, D: SimdDescriptor> DoubleEndedIterator for StridedRows<'a, D> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let ptr = self.back;
+        self.back = self.back.wrapping_sub(self.stride);
+        self.remaining -= 1;
+        // SAFETY: `self.remaining > 0` guarantees `ptr` points to a validated row of
+        // `D::F32Vec::LEN` elements within the shared `src` slice.
+        Some(unsafe { std::slice::from_raw_parts(ptr, D::F32Vec::LEN) })
+    }
+}
+
+impl<'a, D: SimdDescriptor> ExactSizeIterator for StridedRows<'a, D> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
 #[cfg(test)]
 mod test {
     use arbtest::arbitrary::Unstructured;
@@ -964,6 +1311,114 @@ mod test {
         }
     }
     test_all_instruction_sets!(test_transpose_square);
+
+    fn test_transpose_square_swap<D: SimdDescriptor>(d: D) {
+        let len = D::F32Vec::LEN;
+        let stride = 3;
+        let sentinel = -999.0f32;
+        let mut a = vec![sentinel; (len * stride) * len];
+        let mut b = vec![sentinel; (len * stride) * len];
+        let mut orig_a = vec![vec![0.0f32; len]; len];
+        let mut orig_b = vec![vec![0.0f32; len]; len];
+        for r in 0..len {
+            for c in 0..len {
+                let va = (r * len + c) as f32 + 1.0;
+                let vb = (r * len + c) as f32 + 1001.0;
+                orig_a[r][c] = va;
+                orig_b[r][c] = vb;
+                a[r * stride * len + c] = va;
+                b[r * stride * len + c] = vb;
+            }
+        }
+        D::F32Vec::transpose_square_swap(
+            d,
+            D::F32Vec::make_array_slice_mut(&mut a),
+            D::F32Vec::make_array_slice_mut(&mut b),
+            stride,
+        );
+        for r in 0..len {
+            for c in 0..len {
+                assert_eq!(a[r * stride * len + c], orig_b[c][r]);
+                assert_eq!(b[r * stride * len + c], orig_a[c][r]);
+            }
+            for c in len..(stride * len) {
+                assert_eq!(a[r * stride * len + c], sentinel);
+                assert_eq!(b[r * stride * len + c], sentinel);
+            }
+        }
+    }
+    test_all_instruction_sets!(test_transpose_square_swap);
+
+    fn test_strided_helpers<D: SimdDescriptor>(d: D) {
+        let len = D::F32Vec::LEN;
+        let sentinel = -777.0f32;
+        for extra in [0usize, 5] {
+            let stride = len + extra;
+            let rows = 6;
+            let buf_len = (rows - 1) * stride + len + 3;
+
+            // FixedStridedF32Mut
+            let mut buf = vec![sentinel; buf_len];
+            {
+                let mut view = crate::FixedStridedF32Mut::<D, 6>::new(&mut buf, stride);
+                view.store_row::<0>(D::F32Vec::splat(d, 10.0));
+                view.store_row::<5>(D::F32Vec::splat(d, 15.0));
+                view.store_row::<2>(D::F32Vec::splat(d, 12.0));
+                view.store_row::<1>(D::F32Vec::splat(d, 11.0));
+                view.store_row::<4>(D::F32Vec::splat(d, 14.0));
+                view.store_row::<3>(D::F32Vec::splat(d, 13.0));
+            }
+            for r in 0..rows {
+                for c in 0..len {
+                    assert_eq!(buf[r * stride + c], 10.0 + r as f32);
+                }
+                if r + 1 < rows {
+                    for c in len..stride {
+                        assert_eq!(buf[r * stride + c], sentinel);
+                    }
+                }
+            }
+            for &v in &buf[(rows - 1) * stride + len..] {
+                assert_eq!(v, sentinel);
+            }
+
+            // StridedRowsMut + split_at + rev + StridedRows
+            let mut buf2 = vec![sentinel; buf_len];
+            {
+                let it = crate::StridedRowsMut::<D>::new(&mut buf2, stride, rows);
+                assert_eq!(it.len(), rows);
+                let (top, bot) = it.split_at(3);
+                for (i, (rt, rb)) in top.zip(bot.rev()).enumerate() {
+                    D::F32Vec::splat(d, (i + 1) as f32).store(rt);
+                    D::F32Vec::splat(d, (rows - i) as f32).store(rb);
+                }
+            }
+            let read_it = crate::StridedRows::<D>::new(&buf2, stride, rows);
+            assert_eq!(read_it.len(), rows);
+            let (rtop, rbot) = read_it.split_at(3);
+            for (i, (rt, rb)) in rtop.zip(rbot.rev()).enumerate() {
+                assert!(rt.iter().all(|&v| v == (i + 1) as f32));
+                assert!(rb.iter().all(|&v| v == (rows - i) as f32));
+            }
+            for &v in &buf2[(rows - 1) * stride + len..] {
+                assert_eq!(v, sentinel);
+            }
+
+            // Empty StridedRows / StridedRowsMut
+            let mut empty = vec![];
+            assert!(
+                crate::StridedRowsMut::<D>::new(&mut empty, stride, 0)
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                crate::StridedRows::<D>::new(&empty, stride, 0)
+                    .next_back()
+                    .is_none()
+            );
+        }
+    }
+    test_all_instruction_sets!(test_strided_helpers);
 
     fn test_store_interleaved_2<D: SimdDescriptor>(d: D) {
         let len = D::F32Vec::LEN;

@@ -635,33 +635,97 @@ impl F32SimdVec for F32VecSse42 {
     fn transpose_square(d: Self::Descriptor, data: &mut [Self::UnderlyingArray], stride: usize) {
         #[target_feature(enable = "sse4.2")]
         #[inline]
-        fn transpose4x4f32(d: Sse42Descriptor, data: &mut [[f32; 4]], stride: usize) {
-            assert!(data.len() > stride * 3);
+        fn transpose4x4f32(data: &mut [[f32; 4]], stride: usize) {
+            assert!(stride.checked_mul(3).is_some_and(|m| m < data.len()));
+            // SAFETY: `stride * 3 < data.len()` without overflow, so `k * stride < data.len()`
+            // for all `k in 0..4`, and sse4.2 is enabled via `#[target_feature]`.
+            unsafe {
+                let ptr = data.as_ptr();
+                let p0 = _mm_loadu_ps(ptr.cast());
+                let p1 = _mm_loadu_ps(ptr.add(stride).cast());
+                let p2 = _mm_loadu_ps(ptr.add(2 * stride).cast());
+                let p3 = _mm_loadu_ps(ptr.add(3 * stride).cast());
 
-            let p0 = F32VecSse42::load_array(d, &data[0]).0;
-            let p1 = F32VecSse42::load_array(d, &data[1 * stride]).0;
-            let p2 = F32VecSse42::load_array(d, &data[2 * stride]).0;
-            let p3 = F32VecSse42::load_array(d, &data[3 * stride]).0;
+                let q0 = _mm_unpacklo_ps(p0, p2);
+                let q1 = _mm_unpacklo_ps(p1, p3);
+                let q2 = _mm_unpackhi_ps(p0, p2);
+                let q3 = _mm_unpackhi_ps(p1, p3);
 
-            let q0 = _mm_unpacklo_ps(p0, p2);
-            let q1 = _mm_unpacklo_ps(p1, p3);
-            let q2 = _mm_unpackhi_ps(p0, p2);
-            let q3 = _mm_unpackhi_ps(p1, p3);
-
-            let r0 = _mm_unpacklo_ps(q0, q1);
-            let r1 = _mm_unpackhi_ps(q0, q1);
-            let r2 = _mm_unpacklo_ps(q2, q3);
-            let r3 = _mm_unpackhi_ps(q2, q3);
-
-            F32VecSse42(r0, d).store_array(&mut data[0]);
-            F32VecSse42(r1, d).store_array(&mut data[1 * stride]);
-            F32VecSse42(r2, d).store_array(&mut data[2 * stride]);
-            F32VecSse42(r3, d).store_array(&mut data[3 * stride]);
+                let out = data.as_mut_ptr();
+                _mm_storeu_ps(out.cast(), _mm_unpacklo_ps(q0, q1));
+                _mm_storeu_ps(out.add(stride).cast(), _mm_unpackhi_ps(q0, q1));
+                _mm_storeu_ps(out.add(2 * stride).cast(), _mm_unpacklo_ps(q2, q3));
+                _mm_storeu_ps(out.add(3 * stride).cast(), _mm_unpackhi_ps(q2, q3));
+            }
         }
-
+        let _ = d;
         // SAFETY: the safety invariant on `d` guarantees sse42
         unsafe {
-            transpose4x4f32(d, data, stride);
+            transpose4x4f32(data, stride);
+        }
+    }
+
+    #[inline(always)]
+    fn transpose_square_swap(
+        d: Self::Descriptor,
+        a: &mut [Self::UnderlyingArray],
+        b: &mut [Self::UnderlyingArray],
+        stride: usize,
+    ) {
+        #[target_feature(enable = "sse4.2")]
+        #[inline]
+        fn transpose4x4_swap_f32(a: &mut [[f32; 4]], b: &mut [[f32; 4]], stride: usize) {
+            assert!(
+                stride
+                    .checked_mul(3)
+                    .is_some_and(|m| m < a.len() && m < b.len())
+            );
+            // SAFETY: `stride * 3 < a.len()` and `< b.len()` without overflow, `a` and `b` are
+            // disjoint `&mut` slices, and sse4.2 is enabled via `#[target_feature]`.
+            unsafe {
+                let pa = a.as_ptr();
+                let a0 = _mm_loadu_ps(pa.cast());
+                let a1 = _mm_loadu_ps(pa.add(stride).cast());
+                let a2 = _mm_loadu_ps(pa.add(2 * stride).cast());
+                let a3 = _mm_loadu_ps(pa.add(3 * stride).cast());
+
+                let qa0 = _mm_unpacklo_ps(a0, a2);
+                let qa1 = _mm_unpacklo_ps(a1, a3);
+                let qa2 = _mm_unpackhi_ps(a0, a2);
+                let qa3 = _mm_unpackhi_ps(a1, a3);
+                let ta0 = _mm_unpacklo_ps(qa0, qa1);
+                let ta1 = _mm_unpackhi_ps(qa0, qa1);
+                let ta2 = _mm_unpacklo_ps(qa2, qa3);
+                let ta3 = _mm_unpackhi_ps(qa2, qa3);
+
+                let pb = b.as_ptr();
+                let b0 = _mm_loadu_ps(pb.cast());
+                let b1 = _mm_loadu_ps(pb.add(stride).cast());
+                let b2 = _mm_loadu_ps(pb.add(2 * stride).cast());
+                let b3 = _mm_loadu_ps(pb.add(3 * stride).cast());
+
+                let ob = b.as_mut_ptr();
+                _mm_storeu_ps(ob.cast(), ta0);
+                _mm_storeu_ps(ob.add(stride).cast(), ta1);
+                _mm_storeu_ps(ob.add(2 * stride).cast(), ta2);
+                _mm_storeu_ps(ob.add(3 * stride).cast(), ta3);
+
+                let qb0 = _mm_unpacklo_ps(b0, b2);
+                let qb1 = _mm_unpacklo_ps(b1, b3);
+                let qb2 = _mm_unpackhi_ps(b0, b2);
+                let qb3 = _mm_unpackhi_ps(b1, b3);
+
+                let oa = a.as_mut_ptr();
+                _mm_storeu_ps(oa.cast(), _mm_unpacklo_ps(qb0, qb1));
+                _mm_storeu_ps(oa.add(stride).cast(), _mm_unpackhi_ps(qb0, qb1));
+                _mm_storeu_ps(oa.add(2 * stride).cast(), _mm_unpacklo_ps(qb2, qb3));
+                _mm_storeu_ps(oa.add(3 * stride).cast(), _mm_unpackhi_ps(qb2, qb3));
+            }
+        }
+        let _ = d;
+        // SAFETY: the safety invariant on `d` guarantees sse42
+        unsafe {
+            transpose4x4_swap_f32(a, b, stride);
         }
     }
 }

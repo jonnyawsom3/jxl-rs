@@ -7,7 +7,7 @@
 #![allow(clippy::type_complexity)]
 #![allow(clippy::erasing_op)]
 #![allow(clippy::identity_op)]
-use jxl_simd::{F32SimdVec, SimdDescriptor};
+use jxl_simd::{F32SimdVec, FixedStridedF32Mut, SimdDescriptor};
 
 use crate::*;
 
@@ -36,6 +36,23 @@ pub(super) fn do_idct_2<D: SimdDescriptor>(
     (v0, v1) = idct_2(d, v0, v1);
     v0.store_array(&mut data[0 * stride]);
     v1.store_array(&mut data[1 * stride]);
+}
+
+#[inline(always)]
+pub(super) fn do_idct_2_to_out<D: SimdDescriptor>(
+    d: D,
+    data: &[<D::F32Vec as F32SimdVec>::UnderlyingArray],
+    stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    assert!(data.len() > 1 * stride);
+    let mut v0 = D::F32Vec::load_array(d, &data[0 * stride]);
+    let mut v1 = D::F32Vec::load_array(d, &data[1 * stride]);
+    (v0, v1) = idct_2(d, v0, v1);
+    let mut out = FixedStridedF32Mut::<D, 2>::new(out, out_stride);
+    out.store_row::<0>(v0);
+    out.store_row::<1>(v1);
 }
 
 #[inline(always)]

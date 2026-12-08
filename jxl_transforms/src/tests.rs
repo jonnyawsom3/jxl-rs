@@ -335,9 +335,9 @@ test_idct2d_eq_slow!(test_idct2d_8_32_eq_slow, 8, 32, idct2d_8_32, 5e-6);
 test_idct2d_eq_slow!(test_idct2d_32_16_eq_slow, 32, 16, idct2d_32_16, 1e-5);
 test_idct2d_eq_slow!(test_idct2d_16_32_eq_slow, 16, 32, idct2d_16_32, 1e-5);
 test_idct2d_eq_slow!(test_idct2d_32_32_eq_slow, 32, 32, idct2d_32_32, 5e-5);
-test_idct2d_eq_slow!(test_idct2d_64_32_eq_slow, 64, 32, idct2d_64_32, 1e-4);
-test_idct2d_eq_slow!(test_idct2d_32_64_eq_slow, 32, 64, idct2d_32_64, 1e-4);
-test_idct2d_eq_slow!(test_idct2d_64_64_eq_slow, 64, 64, idct2d_64_64, 1e-4);
+test_idct2d_large!(test_idct2d_64_32_eq_slow, 64, 32, idct2d_64_32, 1e-4);
+test_idct2d_large!(test_idct2d_32_64_eq_slow, 32, 64, idct2d_32_64, 1e-4);
+test_idct2d_large!(test_idct2d_64_64_eq_slow, 64, 64, idct2d_64_64, 1e-4);
 test_idct2d_large!(test_idct2d_128_64_eq_slow, 128, 64, idct2d_128_64, 5e-4);
 test_idct2d_large!(test_idct2d_64_128_eq_slow, 64, 128, idct2d_64_128, 5e-4);
 test_idct2d_large!(test_idct2d_128_128_eq_slow, 128, 128, idct2d_128_128, 5e-4);
@@ -497,3 +497,276 @@ test_reinterpreting_dct_eq_slow!(
     32,
     5e-6
 );
+
+macro_rules! test_idct2d_to_out_matches_inplace {
+    ($test_name:ident, $rows:expr, $cols:expr, $inplace:expr, $to_out:expr) => {
+        fn $test_name<D: SimdDescriptor>(d: D) {
+            const R: usize = $rows;
+            const C: usize = $cols;
+            let slow_input = random_matrix(R, C);
+            let input: Vec<f32> = slow_input
+                .iter()
+                .flat_map(|x| x.iter())
+                .map(|&x| x as f32)
+                .collect();
+
+            let mut expected = input.clone();
+            ($inplace)(d, &mut expected);
+
+            let stride = C + 7;
+            let sentinel = -12345.5f32;
+            let mut out = vec![sentinel; (R - 1) * stride + C + 5];
+            let mut buf = input;
+            ($to_out)(d, &mut buf, &mut out, stride);
+
+            for r in 0..R {
+                for c in 0..C {
+                    check_close(out[r * stride + c] as f64, expected[r * C + c] as f64, 1e-6);
+                }
+                if r + 1 < R {
+                    for c in C..stride {
+                        assert_eq!(out[r * stride + c], sentinel);
+                    }
+                }
+            }
+            for &v in &out[(R - 1) * stride + C..] {
+                assert_eq!(v, sentinel);
+            }
+        }
+        test_all_instruction_sets!($test_name);
+    };
+}
+
+test_idct2d_to_out_matches_inplace!(test_idct2d_8_8_to_out, 8, 8, idct2d_8_8, idct2d_8_8_to_out);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_16_8_to_out,
+    16,
+    8,
+    idct2d_16_8,
+    idct2d_16_8_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_8_16_to_out,
+    8,
+    16,
+    idct2d_8_16,
+    idct2d_8_16_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_16_16_to_out,
+    16,
+    16,
+    idct2d_16_16,
+    idct2d_16_16_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_32_8_to_out,
+    32,
+    8,
+    idct2d_32_8,
+    idct2d_32_8_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_8_32_to_out,
+    8,
+    32,
+    idct2d_8_32,
+    idct2d_8_32_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_32_16_to_out,
+    32,
+    16,
+    idct2d_32_16,
+    idct2d_32_16_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_16_32_to_out,
+    16,
+    32,
+    idct2d_16_32,
+    idct2d_16_32_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_32_32_to_out,
+    32,
+    32,
+    idct2d_32_32,
+    idct2d_32_32_to_out
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_64_32_to_out,
+    64,
+    32,
+    |d, x| idct2d_64_32(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_64_32_to_out(d, x, o, s, &mut Default::default())
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_32_64_to_out,
+    32,
+    64,
+    |d, x| idct2d_32_64(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_32_64_to_out(d, x, o, s, &mut Default::default())
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_64_64_to_out,
+    64,
+    64,
+    |d, x| idct2d_64_64(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_64_64_to_out(d, x, o, s, &mut Default::default())
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_128_64_to_out,
+    128,
+    64,
+    |d, x| idct2d_128_64(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_128_64_to_out(d, x, o, s, &mut Default::default())
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_64_128_to_out,
+    64,
+    128,
+    |d, x| idct2d_64_128(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_64_128_to_out(d, x, o, s, &mut Default::default())
+);
+test_idct2d_to_out_matches_inplace!(
+    test_idct2d_128_128_to_out,
+    128,
+    128,
+    |d, x| idct2d_128_128(d, x, &mut Default::default()),
+    |d, x, o, s| idct2d_128_128_to_out(d, x, o, s, &mut Default::default())
+);
+
+fn test_lf_only_to_out_all_shapes<D: SimdDescriptor>(d: D) {
+    use crate::transform::transform_to_pixels_to_out_impl;
+    use crate::transform_map::HfTransformType;
+
+    let shapes = [
+        (HfTransformType::DCT, 1usize, 1usize, 1e-5),
+        (HfTransformType::DCT8X16, 2, 1, 1e-5),
+        (HfTransformType::DCT16X8, 1, 2, 1e-5),
+        (HfTransformType::DCT16X16, 2, 2, 1e-5),
+        (HfTransformType::DCT8X32, 4, 1, 1e-5),
+        (HfTransformType::DCT32X8, 1, 4, 1e-5),
+        (HfTransformType::DCT16X32, 4, 2, 2e-5),
+        (HfTransformType::DCT32X16, 2, 4, 2e-5),
+        (HfTransformType::DCT32X32, 4, 4, 5e-5),
+        (HfTransformType::DCT32X64, 8, 4, 1e-4),
+        (HfTransformType::DCT64X32, 4, 8, 1e-4),
+        (HfTransformType::DCT64X64, 8, 8, 1e-4),
+    ];
+
+    let mut rng = ChaCha12Rng::seed_from_u64(0x1f0a_5512);
+    let mut scratch = IdctLargeScratch::default();
+    let mut tmp = vec![0.0f32; 8 * 64];
+    let sentinel = -8888.25f32;
+
+    for (tt, xs, ys, tol) in shapes {
+        let w = 8 * xs;
+        let h = 8 * ys;
+        let n = w * h;
+        let out_stride = w + 5;
+        let y_stride = w + 9;
+
+        let lf_c: Vec<f32> = (0..xs * ys).map(|_| rng.random_range(-5.0..5.0)).collect();
+        let lf_y: Vec<f32> = (0..xs * ys).map(|_| rng.random_range(-5.0..5.0)).collect();
+        let ac_y: Vec<f32> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let cc_mul = 0.375f32;
+
+        // 1. Pure LF-only (no CfL)
+        let mut ref_lf = lf_c.clone();
+        let mut ref_tb = vec![0.0f32; n];
+        let mut ref_out = vec![0.0f32; (h - 1) * out_stride + w];
+        transform_to_pixels_to_out_impl(
+            d,
+            tt,
+            &mut ref_lf,
+            &mut ref_tb,
+            &mut ref_out,
+            out_stride,
+            &mut scratch,
+        );
+
+        let mut fast_out = vec![sentinel; (h - 1) * out_stride + w + 3];
+        lf_only_to_out(d, xs, ys, &lf_c, &mut tmp, &mut fast_out, out_stride, None);
+        for r in 0..h {
+            for c in 0..w {
+                check_close(
+                    fast_out[r * out_stride + c] as f64,
+                    ref_out[r * out_stride + c] as f64,
+                    tol,
+                );
+            }
+            if r + 1 < h {
+                for c in w..out_stride {
+                    assert_eq!(fast_out[r * out_stride + c], sentinel);
+                }
+            }
+        }
+        for &v in &fast_out[(h - 1) * out_stride + w..] {
+            assert_eq!(v, sentinel);
+        }
+
+        // 2. CfL-only (ac_c == cc_mul * ac_y, lf == lf_c)
+        let mut y_lf_buf = lf_y.clone();
+        let mut y_tb = ac_y.clone();
+        let mut y_out = vec![0.0f32; (h - 1) * y_stride + w];
+        transform_to_pixels_to_out_impl(
+            d,
+            tt,
+            &mut y_lf_buf,
+            &mut y_tb,
+            &mut y_out,
+            y_stride,
+            &mut scratch,
+        );
+
+        let mut cfl_ref_lf = lf_c.clone();
+        let mut cfl_ref_tb: Vec<f32> = ac_y.iter().map(|&v| v * cc_mul).collect();
+        let mut cfl_ref_out = vec![0.0f32; (h - 1) * out_stride + w];
+        transform_to_pixels_to_out_impl(
+            d,
+            tt,
+            &mut cfl_ref_lf,
+            &mut cfl_ref_tb,
+            &mut cfl_ref_out,
+            out_stride,
+            &mut scratch,
+        );
+
+        let lf_diff: Vec<f32> = lf_c
+            .iter()
+            .zip(lf_y.iter())
+            .map(|(&c, &y)| c - cc_mul * y)
+            .collect();
+        let mut cfl_fast_out = vec![sentinel; (h - 1) * out_stride + w + 3];
+        lf_only_to_out(
+            d,
+            xs,
+            ys,
+            &lf_diff,
+            &mut tmp,
+            &mut cfl_fast_out,
+            out_stride,
+            Some((cc_mul, &y_out, y_stride)),
+        );
+        for r in 0..h {
+            for c in 0..w {
+                check_close(
+                    cfl_fast_out[r * out_stride + c] as f64,
+                    cfl_ref_out[r * out_stride + c] as f64,
+                    tol * 2.0,
+                );
+            }
+            if r + 1 < h {
+                for c in w..out_stride {
+                    assert_eq!(cfl_fast_out[r * out_stride + c], sentinel);
+                }
+            }
+        }
+        for &v in &cfl_fast_out[(h - 1) * out_stride + w..] {
+            assert_eq!(v, sentinel);
+        }
+    }
+}
+test_all_instruction_sets!(test_lf_only_to_out_all_shapes);

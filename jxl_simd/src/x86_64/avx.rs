@@ -700,33 +700,104 @@ impl F32SimdVec for F32VecAvx {
     fn transpose_square(d: Self::Descriptor, data: &mut [Self::UnderlyingArray], stride: usize) {
         #[target_feature(enable = "avx2")]
         #[inline]
-        fn transpose8x8f32(d: AvxDescriptor, data: &mut [[f32; 8]], stride: usize) {
-            assert!(data.len() > stride * 7);
-
-            let r0 = F32VecAvx::load_array(d, &data[0]).0;
-            let r1 = F32VecAvx::load_array(d, &data[1 * stride]).0;
-            let r2 = F32VecAvx::load_array(d, &data[2 * stride]).0;
-            let r3 = F32VecAvx::load_array(d, &data[3 * stride]).0;
-            let r4 = F32VecAvx::load_array(d, &data[4 * stride]).0;
-            let r5 = F32VecAvx::load_array(d, &data[5 * stride]).0;
-            let r6 = F32VecAvx::load_array(d, &data[6 * stride]).0;
-            let r7 = F32VecAvx::load_array(d, &data[7 * stride]).0;
-
-            let (c0, c1, c2, c3, c4, c5, c6, c7) =
-                transpose_8x8_core(r0, r1, r2, r3, r4, r5, r6, r7);
-
-            F32VecAvx(c0, d).store_array(&mut data[0]);
-            F32VecAvx(c1, d).store_array(&mut data[1 * stride]);
-            F32VecAvx(c2, d).store_array(&mut data[2 * stride]);
-            F32VecAvx(c3, d).store_array(&mut data[3 * stride]);
-            F32VecAvx(c4, d).store_array(&mut data[4 * stride]);
-            F32VecAvx(c5, d).store_array(&mut data[5 * stride]);
-            F32VecAvx(c6, d).store_array(&mut data[6 * stride]);
-            F32VecAvx(c7, d).store_array(&mut data[7 * stride]);
+        fn transpose8x8f32(data: &mut [[f32; 8]], stride: usize) {
+            assert!(stride.checked_mul(7).is_some_and(|m| m < data.len()));
+            // SAFETY: `stride * 7 < data.len()` without overflow, so `k * stride < data.len()`
+            // for all `k in 0..8`, and avx2 is enabled via `#[target_feature]`.
+            unsafe {
+                let ptr = data.as_ptr();
+                let (c0, c1, c2, c3, c4, c5, c6, c7) = transpose_8x8_core(
+                    _mm256_loadu_ps(ptr.cast()),
+                    _mm256_loadu_ps(ptr.add(stride).cast()),
+                    _mm256_loadu_ps(ptr.add(2 * stride).cast()),
+                    _mm256_loadu_ps(ptr.add(3 * stride).cast()),
+                    _mm256_loadu_ps(ptr.add(4 * stride).cast()),
+                    _mm256_loadu_ps(ptr.add(5 * stride).cast()),
+                    _mm256_loadu_ps(ptr.add(6 * stride).cast()),
+                    _mm256_loadu_ps(ptr.add(7 * stride).cast()),
+                );
+                let out = data.as_mut_ptr();
+                _mm256_storeu_ps(out.cast(), c0);
+                _mm256_storeu_ps(out.add(stride).cast(), c1);
+                _mm256_storeu_ps(out.add(2 * stride).cast(), c2);
+                _mm256_storeu_ps(out.add(3 * stride).cast(), c3);
+                _mm256_storeu_ps(out.add(4 * stride).cast(), c4);
+                _mm256_storeu_ps(out.add(5 * stride).cast(), c5);
+                _mm256_storeu_ps(out.add(6 * stride).cast(), c6);
+                _mm256_storeu_ps(out.add(7 * stride).cast(), c7);
+            }
         }
+        let _ = d;
         // SAFETY: the safety invariant on `d` guarantees avx2
         unsafe {
-            transpose8x8f32(d, data, stride);
+            transpose8x8f32(data, stride);
+        }
+    }
+
+    #[inline(always)]
+    fn transpose_square_swap(
+        d: Self::Descriptor,
+        a: &mut [Self::UnderlyingArray],
+        b: &mut [Self::UnderlyingArray],
+        stride: usize,
+    ) {
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn transpose8x8_swap_f32(a: &mut [[f32; 8]], b: &mut [[f32; 8]], stride: usize) {
+            assert!(
+                stride
+                    .checked_mul(7)
+                    .is_some_and(|m| m < a.len() && m < b.len())
+            );
+            // SAFETY: `stride * 7 < a.len()` and `< b.len()` without overflow, `a` and `b` are
+            // disjoint `&mut` slices, and avx2 is enabled via `#[target_feature]`.
+            unsafe {
+                let pa = a.as_ptr();
+                let ta = transpose_8x8_core(
+                    _mm256_loadu_ps(pa.cast()),
+                    _mm256_loadu_ps(pa.add(stride).cast()),
+                    _mm256_loadu_ps(pa.add(2 * stride).cast()),
+                    _mm256_loadu_ps(pa.add(3 * stride).cast()),
+                    _mm256_loadu_ps(pa.add(4 * stride).cast()),
+                    _mm256_loadu_ps(pa.add(5 * stride).cast()),
+                    _mm256_loadu_ps(pa.add(6 * stride).cast()),
+                    _mm256_loadu_ps(pa.add(7 * stride).cast()),
+                );
+                let pb = b.as_ptr();
+                let tb = transpose_8x8_core(
+                    _mm256_loadu_ps(pb.cast()),
+                    _mm256_loadu_ps(pb.add(stride).cast()),
+                    _mm256_loadu_ps(pb.add(2 * stride).cast()),
+                    _mm256_loadu_ps(pb.add(3 * stride).cast()),
+                    _mm256_loadu_ps(pb.add(4 * stride).cast()),
+                    _mm256_loadu_ps(pb.add(5 * stride).cast()),
+                    _mm256_loadu_ps(pb.add(6 * stride).cast()),
+                    _mm256_loadu_ps(pb.add(7 * stride).cast()),
+                );
+                let oa = a.as_mut_ptr();
+                _mm256_storeu_ps(oa.cast(), tb.0);
+                _mm256_storeu_ps(oa.add(stride).cast(), tb.1);
+                _mm256_storeu_ps(oa.add(2 * stride).cast(), tb.2);
+                _mm256_storeu_ps(oa.add(3 * stride).cast(), tb.3);
+                _mm256_storeu_ps(oa.add(4 * stride).cast(), tb.4);
+                _mm256_storeu_ps(oa.add(5 * stride).cast(), tb.5);
+                _mm256_storeu_ps(oa.add(6 * stride).cast(), tb.6);
+                _mm256_storeu_ps(oa.add(7 * stride).cast(), tb.7);
+                let ob = b.as_mut_ptr();
+                _mm256_storeu_ps(ob.cast(), ta.0);
+                _mm256_storeu_ps(ob.add(stride).cast(), ta.1);
+                _mm256_storeu_ps(ob.add(2 * stride).cast(), ta.2);
+                _mm256_storeu_ps(ob.add(3 * stride).cast(), ta.3);
+                _mm256_storeu_ps(ob.add(4 * stride).cast(), ta.4);
+                _mm256_storeu_ps(ob.add(5 * stride).cast(), ta.5);
+                _mm256_storeu_ps(ob.add(6 * stride).cast(), ta.6);
+                _mm256_storeu_ps(ob.add(7 * stride).cast(), ta.7);
+            }
+        }
+        let _ = d;
+        // SAFETY: the safety invariant on `d` guarantees avx2
+        unsafe {
+            transpose8x8_swap_f32(a, b, stride);
         }
     }
 }
