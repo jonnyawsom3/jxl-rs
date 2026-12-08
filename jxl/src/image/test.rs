@@ -170,3 +170,54 @@ fn f32_f64_conv() {
         Ok(())
     });
 }
+
+#[test]
+fn rect_slice_and_stride() -> Result<()> {
+    let mut img = Image::<f32>::new_with_value((17, 13), -1.0)?;
+
+    // Empty rects must not trigger alignment UB or panic.
+    let (empty_mut, empty_stride) = img.rect_mut_slice_and_stride(Rect {
+        origin: (3, 4),
+        size: (0, 5),
+    });
+    assert!(empty_mut.is_empty());
+    assert_eq!(empty_stride, 0);
+    let (empty_ref, empty_stride) = img.rect_slice_and_stride(Rect {
+        origin: (3, 4),
+        size: (5, 0),
+    });
+    assert!(empty_ref.is_empty());
+    assert_eq!(empty_stride, 0);
+
+    let rect = Rect {
+        origin: (5, 3),
+        size: (6, 4),
+    };
+    {
+        let (slice, stride) = img.rect_mut_slice_and_stride(rect);
+        assert!(stride >= 17);
+        for y in 0..rect.size.1 {
+            for x in 0..rect.size.0 {
+                slice[y * stride + x] = (y * 10 + x) as f32;
+            }
+        }
+    }
+
+    let (slice, stride) = img.rect_slice_and_stride(rect);
+    for y in 0..rect.size.1 {
+        for x in 0..rect.size.0 {
+            assert_eq!(slice[y * stride + x], (y * 10 + x) as f32);
+        }
+    }
+    for y in 0..13 {
+        for x in 0..17 {
+            let expected = if (5..11).contains(&x) && (3..7).contains(&y) {
+                ((y - 3) * 10 + (x - 5)) as f32
+            } else {
+                -1.0
+            };
+            assert_eq!(img.row(y)[x], expected);
+        }
+    }
+    Ok(())
+}

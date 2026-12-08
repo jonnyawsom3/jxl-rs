@@ -67,6 +67,20 @@ impl OwnedRawImage {
     }
 
     #[inline(always)]
+    pub fn rect_bytes_and_stride(&self, rect: Rect) -> (&[u8], usize) {
+        // SAFETY: `OwnedRawImage` owns all `minimum_allocation_size()` bytes of `self.data`
+        // (allocated initialized in `RawImageBuffer::try_allocate`), so shared reads are valid.
+        unsafe { self.data.rect_bytes_and_stride(rect) }
+    }
+
+    #[inline(always)]
+    pub fn rect_mut_bytes_and_stride(&mut self, rect: Rect) -> (&mut [u8], usize) {
+        // SAFETY: `OwnedRawImage` exclusively owns all `minimum_allocation_size()` bytes of
+        // `self.data` (allocated initialized in `RawImageBuffer::try_allocate`).
+        unsafe { self.data.rect_mut_bytes_and_stride(rect) }
+    }
+
+    #[inline(always)]
     pub fn row(&self, row: usize) -> &[u8] {
         // SAFETY: we have shared access to the accessible bytes of `self.data`.
         unsafe { self.data.row(row) }

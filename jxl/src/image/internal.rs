@@ -125,6 +125,54 @@ impl RawImageBuffer {
         (self.bytes_per_row, self.num_rows)
     }
 
+    /// Returns a byte slice starting at `rect.origin` spanning through the last row of `rect`,
+    /// together with `bytes_between_rows`.
+    ///
+    /// # Safety
+    /// - All `minimum_allocation_size()` bytes of `self` (including inter-row padding) must be
+    ///   valid for shared reads and initialized.
+    #[inline(always)]
+    pub(super) unsafe fn rect_bytes_and_stride(&self, rect: Rect) -> (&[u8], usize) {
+        if rect.size.0 == 0 || rect.size.1 == 0 {
+            return (&[], 0);
+        }
+        assert!(rect.origin.1 < self.num_rows);
+        assert!(rect.origin.1.checked_add(rect.size.1).unwrap() <= self.num_rows);
+        assert!(rect.origin.0 < self.bytes_per_row);
+        assert!(rect.origin.0.checked_add(rect.size.0).unwrap() <= self.bytes_per_row);
+        let start = rect.origin.1 * self.bytes_between_rows + rect.origin.0;
+        let len = (rect.size.1 - 1) * self.bytes_between_rows + rect.size.0;
+        // SAFETY: By the checks above and the safety invariant on `RawImageBuffer`,
+        // `start + len <= (num_rows - 1) * bytes_between_rows + bytes_per_row == minimum_allocation_size() <= isize::MAX`.
+        // The caller guarantees all bytes in the allocation are valid for shared reads and initialized.
+        let slice = unsafe { std::slice::from_raw_parts(self.buf.add(start), len) };
+        (slice, self.bytes_between_rows)
+    }
+
+    /// Returns a mutable byte slice starting at `rect.origin` spanning through the last row of
+    /// `rect`, together with `bytes_between_rows`.
+    ///
+    /// # Safety
+    /// - The caller must have exclusive ownership of all `minimum_allocation_size()` bytes of
+    ///   `self` (including inter-row padding), and all those bytes must be initialized.
+    #[inline(always)]
+    pub(super) unsafe fn rect_mut_bytes_and_stride(&mut self, rect: Rect) -> (&mut [u8], usize) {
+        if rect.size.0 == 0 || rect.size.1 == 0 {
+            return (&mut [], 0);
+        }
+        assert!(rect.origin.1 < self.num_rows);
+        assert!(rect.origin.1.checked_add(rect.size.1).unwrap() <= self.num_rows);
+        assert!(rect.origin.0 < self.bytes_per_row);
+        assert!(rect.origin.0.checked_add(rect.size.0).unwrap() <= self.bytes_per_row);
+        let start = rect.origin.1 * self.bytes_between_rows + rect.origin.0;
+        let len = (rect.size.1 - 1) * self.bytes_between_rows + rect.size.0;
+        // SAFETY: By the checks above and the safety invariant on `RawImageBuffer`,
+        // `start + len <= (num_rows - 1) * bytes_between_rows + bytes_per_row == minimum_allocation_size() <= isize::MAX`.
+        // The caller guarantees exclusive ownership and initialization of all bytes in the allocation.
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.buf.add(start), len) };
+        (slice, self.bytes_between_rows)
+    }
+
     /// # Safety
     /// - The caller must ensure that ownership rules are respected (for example, because they
     ///   have exclusive access to the data).

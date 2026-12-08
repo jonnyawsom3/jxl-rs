@@ -109,6 +109,51 @@ impl<T: ImageDataType> Image<T> {
         }
     }
 
+    /// Returns an immutable slice starting at `rect.origin` spanning through the last row of
+    /// `rect`, together with the row stride in elements of `T`.
+    ///
+    /// Callers must only read within columns `0..rect.size.0` of each strided row.
+    #[inline(always)]
+    pub fn rect_slice_and_stride(&self, rect: Rect) -> (&[T], usize) {
+        let elem_size = T::DATA_TYPE_ID.size();
+        let (bytes, stride_bytes) = self
+            .raw
+            .rect_bytes_and_stride(rect.to_byte_rect(T::DATA_TYPE_ID));
+        if bytes.is_empty() {
+            return (&[], 0);
+        }
+        // SAFETY: `self.raw.data` is aligned to `elem_size` (and `bytes_between_rows` and
+        // `rect.origin.0 * elem_size` are multiples of `elem_size`), `sizeof(T) == elem_size`,
+        // `T` is a bag-of-bits type with no padding, and `bytes` is non-empty and initialized.
+        let slice = unsafe {
+            std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), bytes.len() / elem_size)
+        };
+        (slice, stride_bytes / elem_size)
+    }
+
+    /// Returns a mutable slice starting at `rect.origin` spanning through the last row of `rect`,
+    /// together with the row stride in elements of `T`.
+    ///
+    /// Callers must only write within columns `0..rect.size.0` of each strided row.
+    #[inline(always)]
+    pub fn rect_mut_slice_and_stride(&mut self, rect: Rect) -> (&mut [T], usize) {
+        let elem_size = T::DATA_TYPE_ID.size();
+        let (bytes, stride_bytes) = self
+            .raw
+            .rect_mut_bytes_and_stride(rect.to_byte_rect(T::DATA_TYPE_ID));
+        if bytes.is_empty() {
+            return (&mut [], 0);
+        }
+        // SAFETY: `self.raw.data` is aligned to `elem_size` (and `bytes_between_rows` and
+        // `rect.origin.0 * elem_size` are multiples of `elem_size`), `sizeof(T) == elem_size`,
+        // `T` is a bag-of-bits type with no padding, and `bytes` is non-empty, exclusively owned,
+        // and initialized.
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<T>(), bytes.len() / elem_size)
+        };
+        (slice, stride_bytes / elem_size)
+    }
+
     /// Note: this is quadratic in the number of rows.
     #[inline(always)]
     pub fn distinct_rows_mut<I: DistinctRowsIndexes>(&mut self, rows: I) -> I::Output<'_, T> {
