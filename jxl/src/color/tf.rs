@@ -64,14 +64,9 @@ pub fn linear_to_bt709_simd_vec<D: SimdDescriptor>(d: D, x: D::F32Vec) -> D::F32
         3.269049823284149e-1,
     ];
 
-    let a = x.abs();
-    D::F32Vec::splat(d, 0.018)
-        .gt(a)
-        .if_then_else_f32(
-            a * D::F32Vec::splat(d, 4.5),
-            eval_rational_poly_simd(d, a.sqrt(), P, Q),
-        )
-        .copysign(x)
+    let low = x * D::F32Vec::splat(d, 4.5);
+    let hi = eval_rational_poly_simd(d, x.max(D::F32Vec::splat(d, 0.0)).sqrt(), P, Q);
+    D::F32Vec::splat(d, 0.018).gt(x).if_then_else_f32(low, hi)
 }
 
 const PQ_M1: f64 = 2610.0 / 16384.0;
@@ -154,10 +149,10 @@ pub fn linear_to_pq_simd_vec<D: SimdDescriptor>(
     let a_scaled = a * y_mult;
     let a_1_4 = a_scaled.sqrt().sqrt();
 
-    // Use small polynomial for a < 1e-4, regular polynomial otherwise
+    // Use small polynomial for a_scaled < 1e-4, regular polynomial otherwise
     let y_small = eval_rational_poly_simd(d, a_1_4, PQ_INV_EOTF_P_SMALL, PQ_INV_EOTF_Q_SMALL);
     let y_large = eval_rational_poly_simd(d, a_1_4, PQ_INV_EOTF_P, PQ_INV_EOTF_Q);
-    let y = threshold.gt(a).if_then_else_f32(y_small, y_large);
+    let y = threshold.gt(a_scaled).if_then_else_f32(y_small, y_large);
 
     y.copysign(s)
         .max(D::F32Vec::splat(d, 0.0))
@@ -177,7 +172,7 @@ fn hlg_ootf_inner_vec<D: SimdDescriptor>(
 ) -> [D::F32Vec; 3] {
     let mixed = r.mul_add(lr, g.mul_add(lg, b * lb));
     let mult = crate::util::fast_powf_simd(d, mixed, exp);
-    let mult = D::F32Vec::splat(d, 0.1)
+    let mult = D::F32Vec::splat(d, 0.01)
         .gt(exp.abs())
         .if_then_else_f32(D::F32Vec::splat(d, 1.0), mult);
     [r * mult, g * mult, b * mult]
@@ -334,19 +329,20 @@ mod test {
 
     fn bt709_to_linear(samples: &mut [f32]) {
         for s in samples {
-            let a = s.abs() as f64;
-            let y = if a <= 0.081 {
-                a / 4.5
+            let x = *s as f64;
+            let y = if x <= 0.081 {
+                x / 4.5
             } else {
-                ((a + 0.099) / 1.099).powf(1.0 / 0.45)
+                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
             };
-            *s = (y as f32).copysign(*s);
+            *s = y as f32;
         }
     }
 
     #[inline(always)]
     fn bt709_to_linear_simd<D: SimdDescriptor>(d: D, xsize: usize, samples: &mut [f32]) {
         let threshold = D::F32Vec::splat(d, 0.081);
+        let zero = D::F32Vec::splat(d, 0.0);
         let inv_4_5 = D::F32Vec::splat(d, 1.0 / 4.5);
         let scale = D::F32Vec::splat(d, 1.0 / 1.099);
         let offset = D::F32Vec::splat(d, 0.099 / 1.099);
@@ -357,13 +353,12 @@ mod test {
             .take(xsize.div_ceil(D::F32Vec::LEN))
         {
             let x = D::F32Vec::load(d, vec);
-            let a = x.abs();
-            let linear_part = a * inv_4_5;
-            let gamma_part = crate::util::fast_powf_simd(d, a.mul_add(scale, offset), exp);
+            let linear_part = x * inv_4_5;
+            let gamma_part =
+                crate::util::fast_powf_simd(d, x.max(zero).mul_add(scale, offset), exp);
             threshold
-                .gt(a)
+                .gt(x)
                 .if_then_else_f32(linear_part, gamma_part)
-                .copysign(x)
                 .store(vec);
         }
     }
@@ -392,7 +387,7 @@ mod test {
     ) -> [f32; 3] {
         let system_gamma = hlg_system_gamma(intensity_display) as f64;
         let exp = (1.0 - system_gamma) / system_gamma;
-        if exp.abs() < 0.1 {
+        if exp.abs() < 0.01 {
             return rgb;
         }
         let [lr, lg, lb] = luminance_rgb.map(f64::from);
@@ -461,13 +456,11 @@ mod test {
     /// Naive linear to BT.709 using actual pow for testing.
     fn linear_to_bt709_naive(samples: &mut [f32]) {
         for x in samples {
-            let a = x.abs();
-            *x = if a <= 0.018 {
-                a * 4.5
+            *x = if *x <= 0.018 {
+                *x * 4.5
             } else {
-                a.powf(0.45).mul_add(1.099, -0.099)
-            }
-            .copysign(*x);
+                x.powf(0.45).mul_add(1.099, -0.099)
+            };
         }
     }
 
@@ -589,6 +582,22 @@ mod test {
     }
 
     #[test]
+    fn linear_to_pq_simd_low_intensity_target() {
+        let d = jxl_simd::ScalarDescriptor::new().unwrap();
+        let threshold = jxl_simd::F32SimdVec::splat(d, 1e-4);
+        for intensity_target in [100.0f32, 255.0, 1000.0] {
+            let y_mult = jxl_simd::F32SimdVec::splat(d, intensity_target * 10000f32.recip());
+            let mut expected = vec![1e-6f32, 1e-5, 1e-4, 5e-4, 1e-3, 1e-2, 0.1, 1.0];
+            let actual: Vec<f32> = expected
+                .iter()
+                .map(|&s| linear_to_pq_simd_vec(d, y_mult, threshold, s))
+                .collect();
+            linear_to_pq_precise(intensity_target, &mut expected);
+            assert_close!(all, &expected, &actual, 1e-6);
+        }
+    }
+
+    #[test]
     fn hlg_ootf_simd_arb() {
         arbtest::arbtest(|u| {
             let d = jxl_simd::ScalarDescriptor::new().unwrap();
@@ -612,6 +621,19 @@ mod test {
 
             Ok(())
         });
+    }
+
+    #[test]
+    fn hlg_ootf_applied_at_600_nits() {
+        let d = jxl_simd::ScalarDescriptor::new().unwrap();
+        let intensity_target = 600.0f32;
+        let system_gamma = hlg_system_gamma(intensity_target);
+        let luminance_rgb = [0.2627f32, 0.6780, 0.0593];
+        let rgb = [0.5f32, 0.5, 0.5];
+        let simd = hlg_display_to_scene_vec(d, system_gamma, luminance_rgb, rgb);
+        let expected_gain = 0.5f32.powf((1.0 - system_gamma) / system_gamma);
+        let expected = rgb.map(|c| c * expected_gain);
+        assert_close!(all, &simd, &expected, 2e-5);
     }
 
     #[test]

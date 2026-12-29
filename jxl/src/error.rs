@@ -75,8 +75,6 @@ pub enum Error {
     InvalidUintConfig(u32, u32, Option<u32>),
     #[error("LZ77 enabled when explicitly disallowed")]
     Lz77Disallowed,
-    #[error("LZ77 repeat symbol encountered without decoding any symbols")]
-    UnexpectedLz77Repeat,
     #[error("Huffman alphabet too large: {0}, max is {max}", max = 1 << HUFFMAN_MAX_BITS)]
     AlphabetTooLargeHuff(usize),
     #[error("Invalid Huffman code")]
@@ -118,6 +116,8 @@ pub enum Error {
     PassesLastPassTooLarge,
     #[error("Non-patch reference frame with a crop")]
     NonPatchReferenceWithCrop,
+    #[error("Invalid preview frame header")]
+    InvalidPreviewFrame,
     #[error("Non-444 chroma subsampling is not allowed for bigger than 8x8 transforms")]
     InvalidBlockSizeForChromaSubsampling,
     #[error("Out of memory: {0}")]
@@ -158,7 +158,7 @@ pub enum Error {
     #[error("Invalid alpha channel for blending: {0}, limit is {1}")]
     PatchesInvalidAlphaChannel(usize, usize),
     #[error("Invalid patch blend mode: {0}, limit is {1}")]
-    PatchesInvalidBlendMode(u8, u8),
+    PatchesInvalidBlendMode(u32, u8),
     #[error("Invalid Patch: negative {0}-coordinate: {1} base {0},  {2} delta {0}")]
     PatchesInvalidDelta(String, usize, i32),
     #[error(

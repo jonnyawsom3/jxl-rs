@@ -159,6 +159,7 @@ impl FrameInfo {
         self.frame.as_ref().map(|x| x.toc())
     }
 
+    #[inline(never)]
     pub fn parse_frame_header(
         &mut self,
         is_preview: bool,
@@ -214,6 +215,7 @@ impl FrameInfo {
         Ok(())
     }
 
+    #[inline(never)]
     pub fn parse_toc(&mut self, br: &mut BitReader, bits: &mut usize) -> Result<Toc> {
         if self.toc_parser.is_none() {
             let num_toc_entries = self.frame_header.as_ref().unwrap().num_toc_entries();
@@ -236,6 +238,7 @@ impl FrameInfo {
         Ok(self.toc_parser.take().unwrap().finalize())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn make_frame(
         &mut self,
@@ -247,7 +250,7 @@ impl FrameInfo {
         output_profile: &JxlColorProfile,
         process_mode: ProcessMode,
         level5_limits: bool,
-        downsample_factor: u8,
+        downsampling_shift: u8,
         output_viewport: Rect,
     ) -> Result<()> {
         self.section_size = toc.entries.iter().map(|x| *x as u64).sum();
@@ -280,7 +283,7 @@ impl FrameInfo {
                         file_header.clone(),
                         decode_options,
                         level5_limits,
-                        downsample_factor,
+                        downsampling_shift,
                         output_viewport,
                     )
                 });
@@ -499,7 +502,7 @@ impl FrameInfo {
         do_flush: bool,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
-        let mut br = BitReader::new(buf);
+        let mut br = frame.decoder_state.bit_reader(buf);
         frame.decode_lf_global(&mut br, !is_complete)?;
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
@@ -531,6 +534,7 @@ impl FrameInfo {
     // Ok(None) if the frame is complete
     // Ok(Some(len)) if we need `len` bytes to make progress
     // Err(_) if there was an error.
+    #[inline(never)]
     pub fn process_sections(
         &mut self,
         mut output_buffers: Option<&mut [JxlOutputBuffer<'_>]>,
@@ -565,7 +569,7 @@ impl FrameInfo {
         }
 
         if let Some(buf) = self.lf_global_section.take() {
-            frame.decode_lf_global(&mut BitReader::new(&buf.data), false)?;
+            frame.decode_lf_global(&mut frame.decoder_state.bit_reader(&buf.data), false)?;
             self.section_state.lf_global_done = true;
         }
 
@@ -593,7 +597,7 @@ impl FrameInfo {
                         decoder_state,
                         lf_global,
                         *group,
-                        &mut BitReader::new(&lf_section.data),
+                        &mut decoder_state.bit_reader(&lf_section.data),
                         lf_splitter.as_ref(),
                         hf_meta_splitter.as_ref(),
                     )?;
@@ -615,7 +619,7 @@ impl FrameInfo {
         }
 
         if let Some(hf_global) = self.hf_global_section.take() {
-            frame.decode_hf_global(&mut BitReader::new(&hf_global.data))?;
+            frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
             frame.finalize_lf(parallel_runner)?;
             self.section_state.hf_global_done = true;
         }
@@ -638,7 +642,7 @@ impl FrameInfo {
                     break;
                 };
                 self.section_state.completed_passes[g] += 1;
-                sections.push((pass, BitReader::new(&s.data)));
+                sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
             }
             if !sections.is_empty() {
                 group_readers.push((g, sections));
@@ -723,7 +727,7 @@ impl FrameInfo {
                     return Ok(());
                 }
             } else {
-                let _ = frame.decode_lf_global(&mut BitReader::new(section), true);
+                let _ = frame.decode_lf_global(&mut frame.decoder_state.bit_reader(section), true);
             }
         }
 

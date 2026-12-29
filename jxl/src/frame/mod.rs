@@ -127,6 +127,8 @@ pub struct DecoderState {
     pub use_simple_pipeline: bool,
     #[cfg(test)]
     pub allow_16bit_modular_buffers: bool,
+    #[cfg(feature = "allow-decoding-invalid-files")]
+    invalid_file_workarounds: crate::api::InvalidFileWorkarounds,
     pub high_precision: bool,
     pub alpha_mode: AlphaMode,
     pub adjust_orientation: bool,
@@ -167,10 +169,10 @@ impl DecoderState {
         file_header: FileHeader,
         options: &JxlDecoderOptions,
         level5_limits: bool,
-        downsample_factor: u8,
+        downsampling_shift: u8,
         output_viewport: Rect,
-    ) -> Self {
-        Self {
+    ) -> Box<Self> {
+        Box::new(Self {
             file_header,
             reference_frames: Arc::new([None, None, None, None]),
             lf_frames: std::array::from_fn(|_| None),
@@ -179,20 +181,36 @@ impl DecoderState {
             use_simple_pipeline: options.test_options.use_simple_pipeline,
             #[cfg(test)]
             allow_16bit_modular_buffers: !options.test_options.disable_16bit_modular_buffers,
+            #[cfg(feature = "allow-decoding-invalid-files")]
+            invalid_file_workarounds: options.invalid_file_workarounds,
             high_precision: options.high_precision,
             alpha_mode: options.alpha_mode,
             adjust_orientation: options.adjust_orientation,
-            output_downsampling_shift: downsample_factor as u32,
+            output_downsampling_shift: downsampling_shift as u32,
             output_viewport,
             level5_limits,
             sample_limit: options.sample_limit,
             lf_frame_was_rendered: false,
+        })
+    }
+
+    pub(crate) fn bit_reader<'a>(&self, data: &'a [u8]) -> crate::bit_reader::BitReader<'a> {
+        #[cfg_attr(not(feature = "allow-decoding-invalid-files"), allow(unused_mut))]
+        let mut br = crate::bit_reader::BitReader::new(data);
+        #[cfg(feature = "allow-decoding-invalid-files")]
+        {
+            br.workarounds = self.invalid_file_workarounds;
         }
+        br
     }
 
     pub fn modular_storage(&self) -> ModularStorage {
         #[cfg(test)]
         if !self.allow_16bit_modular_buffers {
+            return ModularStorage::I32;
+        }
+        #[cfg(feature = "allow-decoding-invalid-files")]
+        if self.invalid_file_workarounds.disable_16bit_modular_buffers {
             return ModularStorage::I32;
         }
         if self.file_header.image_metadata.modular_16bit_sufficient {
@@ -336,7 +354,7 @@ pub struct Frame {
     pub(super) hf_global: Option<HfGlobalState>,
     pub(super) lf_image: Option<[Image<f32>; 3]>,
     pub(super) hf_meta: Option<HfMetadata>,
-    pub(super) decoder_state: DecoderState,
+    pub(super) decoder_state: Box<DecoderState>,
     #[cfg(test)]
     use_simple_pipeline: bool,
     #[cfg(test)]
@@ -504,7 +522,7 @@ impl Frame {
         Ok(())
     }
 
-    pub fn finalize(mut self: Box<Self>) -> Result<DecoderState> {
+    pub fn finalize(mut self: Box<Self>) -> Result<Box<DecoderState>> {
         // First, drop the render pipeline to ensure that no other references to the reference
         // frames are around.
         self.render_pipeline = None;

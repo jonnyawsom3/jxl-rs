@@ -65,10 +65,11 @@ impl ImageInfo {
         self.file_header().image_metadata.xyb_encoded
     }
 
+    #[inline(never)]
     pub fn parse_file_header(
         &mut self,
         decode_options: &JxlDecoderOptions,
-        downsample_factor: u8,
+        downsampling_shift: u8,
         br: &mut BitReader,
         bits: &mut usize,
         level5_limits: bool,
@@ -151,7 +152,7 @@ impl ImageInfo {
         basic_info.update_size(
             &file_header,
             decode_options.adjust_orientation,
-            downsample_factor,
+            downsampling_shift,
             Rect {
                 origin: (0, 0),
                 size,
@@ -163,6 +164,7 @@ impl ImageInfo {
         Ok(())
     }
 
+    #[inline(never)]
     pub fn parse_color_encoding(
         &mut self,
         br: &mut BitReader,
@@ -177,14 +179,8 @@ impl ImageInfo {
             let icc_parser = self.icc_parser.as_mut().unwrap();
             *bits = br.total_bits_read();
             for _ in 0..icc_parser.remaining() {
-                match icc_parser.read_one(br) {
-                    Ok(()) => *bits = br.total_bits_read(),
-                    Err(Error::OutOfBounds(c)) => {
-                        // Estimate >= one bit per remaining character to read.
-                        return Err(Error::OutOfBounds(c + icc_parser.remaining() / 8));
-                    }
-                    Err(e) => return Err(e),
-                }
+                icc_parser.read_one(br)?;
+                *bits = br.total_bits_read();
             }
             let icc_result = self.icc_parser.take().unwrap().finalize(br);
             JxlColorProfile::Icc(icc_result?)
@@ -211,7 +207,7 @@ impl CodestreamParser {
         basic_info.update_size(
             file_header,
             options.adjust_orientation,
-            self.downsample_factor,
+            self.downsampling_shift,
             self.crop_region,
         );
     }

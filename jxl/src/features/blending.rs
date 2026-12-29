@@ -87,24 +87,80 @@ simd_function!(
         } else {
             (&bg_alpha_old[..xsize], &fg_alpha[..xsize])
         };
-        let maybe_clamp_vec = |v: D::F32Vec| if clamp { v.max(zero).min(one) } else { v };
+        let full_len = xsize - xsize % lanes;
 
-        for k in 0..xsize.div_ceil(lanes) {
-            let x = k * lanes;
-            let top_a = maybe_clamp_vec(load_vec(d, top_alpha, x));
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn blend_channel<D: SimdDescriptor>(
+            top_a: D::F32Vec,
+            one_minus_top_a: D::F32Vec,
+            bottom_weight: D::F32Vec,
+            reciprocal_a: D::F32Vec,
+            bg_v: D::F32Vec,
+            fg_v: D::F32Vec,
+            fg_on_top: bool,
+            alpha_associated: bool,
+        ) -> D::F32Vec {
+            let (top_c, bottom_c) = if fg_on_top { (fg_v, bg_v) } else { (bg_v, fg_v) };
+            if alpha_associated {
+                bottom_c.mul_add(one_minus_top_a, top_c)
+            } else {
+                top_c.mul_add(top_a, bottom_c * bottom_weight) * reciprocal_a
+            }
+        }
+
+        for x in (0..full_len).step_by(lanes) {
+            let mut top_a = D::F32Vec::load(d, &top_alpha[x..]);
+            if clamp {
+                top_a = top_a.max(zero).min(one);
+            }
+            let bottom_a = D::F32Vec::load(d, &bottom_alpha[x..]);
+            let one_minus_top_a = one - top_a;
+            let new_a = one_minus_top_a.neg_mul_add(one - bottom_a, one);
+            let reciprocal_a = new_a.gt(zero).if_then_else_f32(one / new_a, zero);
+            let bottom_weight = bottom_a * one_minus_top_a;
+            for c in 0..3 {
+                let bg_v = D::F32Vec::load(d, &bg_c[c][x..]);
+                let fg_v = D::F32Vec::load(d, &fg_c[c][x..]);
+                let out = blend_channel::<D>(
+                    top_a,
+                    one_minus_top_a,
+                    bottom_weight,
+                    reciprocal_a,
+                    bg_v,
+                    fg_v,
+                    fg_on_top,
+                    alpha_associated,
+                );
+                out.store(&mut bg_c[c][x..]);
+            }
+            new_a.store(&mut bg_alpha[x..]);
+        }
+
+        if full_len < xsize {
+            let x = full_len;
+            let mut top_a = load_vec(d, top_alpha, x);
+            if clamp {
+                top_a = top_a.max(zero).min(one);
+            }
             let bottom_a = load_vec(d, bottom_alpha, x);
             let one_minus_top_a = one - top_a;
-            let new_a = one - one_minus_top_a * (one - bottom_a);
+            let new_a = one_minus_top_a.neg_mul_add(one - bottom_a, one);
             let reciprocal_a = new_a.gt(zero).if_then_else_f32(one / new_a, zero);
+            let bottom_weight = bottom_a * one_minus_top_a;
             for c in 0..3 {
                 let bg_v = load_vec(d, bg_c[c], x);
                 let fg_v = load_vec(d, fg_c[c], x);
-                let (top_c, bottom_c) = if fg_on_top { (fg_v, bg_v) } else { (bg_v, fg_v) };
-                let out = if alpha_associated {
-                    top_c + bottom_c * one_minus_top_a
-                } else {
-                    (top_c * top_a + bottom_c * bottom_a * one_minus_top_a) * reciprocal_a
-                };
+                let out = blend_channel::<D>(
+                    top_a,
+                    one_minus_top_a,
+                    bottom_weight,
+                    reciprocal_a,
+                    bg_v,
+                    fg_v,
+                    fg_on_top,
+                    alpha_associated,
+                );
                 store_vec(d, out, bg_c[c], x);
             }
             store_vec(d, new_a, bg_alpha, x);
@@ -124,15 +180,34 @@ simd_function!(
 
         let bg_alpha = &mut bg_alpha[..xsize];
         let fg_alpha = &fg_alpha[..xsize];
-        let maybe_clamp_vec = |v: D::F32Vec| if clamp { v.max(zero).min(one) } else { v };
+        let full_len = xsize - xsize % lanes;
 
-        for k in 0..xsize.div_ceil(lanes) {
-            let x = k * lanes;
+        for x in (0..full_len).step_by(lanes) {
+            let fg_a = D::F32Vec::load(d, &fg_alpha[x..]);
+            let bg_a = D::F32Vec::load(d, &bg_alpha[x..]);
+            let (mut top_a, bottom_a) = if fg_on_top { (fg_a, bg_a) } else { (bg_a, fg_a) };
+            if clamp {
+                top_a = top_a.max(zero).min(one);
+            }
+            (one - top_a)
+                .neg_mul_add(one - bottom_a, one)
+                .store(&mut bg_alpha[x..]);
+        }
+
+        if full_len < xsize {
+            let x = full_len;
             let fg_a = load_vec(d, fg_alpha, x);
             let bg_a = load_vec(d, bg_alpha, x);
-            let (top_a, bottom_a) = if fg_on_top { (fg_a, bg_a) } else { (bg_a, fg_a) };
-            let top_a = maybe_clamp_vec(top_a);
-            store_vec(d, one - (one - top_a) * (one - bottom_a), bg_alpha, x);
+            let (mut top_a, bottom_a) = if fg_on_top { (fg_a, bg_a) } else { (bg_a, fg_a) };
+            if clamp {
+                top_a = top_a.max(zero).min(one);
+            }
+            store_vec(
+                d,
+                (one - top_a).neg_mul_add(one - bottom_a, one),
+                bg_alpha,
+                x,
+            );
         }
     }
 );
@@ -144,8 +219,12 @@ simd_function!(
         let lanes = D::F32Vec::LEN;
         let dst = &mut dst[..xsize];
         let src = &src[..xsize];
-        for k in 0..xsize.div_ceil(lanes) {
-            let x = k * lanes;
+        let full_len = xsize - xsize % lanes;
+        for x in (0..full_len).step_by(lanes) {
+            (D::F32Vec::load(d, &dst[x..]) + D::F32Vec::load(d, &src[x..])).store(&mut dst[x..]);
+        }
+        if full_len < xsize {
+            let x = full_len;
             store_vec(d, load_vec(d, dst, x) + load_vec(d, src, x), dst, x);
         }
     }
@@ -154,17 +233,38 @@ simd_function!(
 simd_function!(
     mul,
     d: D,
-    fn mul_impl(dst: &mut [f32], src: &[f32], xsize: usize, clamp: bool) {
+    fn mul_impl(dst: &mut [f32], src: &[f32], xsize: usize, clamp: bool, order: BlendOrder) {
+        let clamp_src = order == BlendOrder::Above;
         let lanes = D::F32Vec::LEN;
         let one = D::F32Vec::splat(d, 1.0);
         let zero = D::F32Vec::zero(d);
         let dst = &mut dst[..xsize];
         let src = &src[..xsize];
-        let maybe_clamp_vec = |v: D::F32Vec| if clamp { v.max(zero).min(one) } else { v };
-        for k in 0..xsize.div_ceil(lanes) {
-            let x = k * lanes;
-            let s = maybe_clamp_vec(load_vec(d, src, x));
-            store_vec(d, load_vec(d, dst, x) * s, dst, x);
+        let full_len = xsize - xsize % lanes;
+        for x in (0..full_len).step_by(lanes) {
+            let mut d_v = D::F32Vec::load(d, &dst[x..]);
+            let mut s_v = D::F32Vec::load(d, &src[x..]);
+            if clamp {
+                if clamp_src {
+                    s_v = s_v.max(zero).min(one);
+                } else {
+                    d_v = d_v.max(zero).min(one);
+                }
+            }
+            (d_v * s_v).store(&mut dst[x..]);
+        }
+        if full_len < xsize {
+            let x = full_len;
+            let mut d_v = load_vec(d, dst, x);
+            let mut s_v = load_vec(d, src, x);
+            if clamp {
+                if clamp_src {
+                    s_v = s_v.max(zero).min(one);
+                } else {
+                    d_v = d_v.max(zero).min(one);
+                }
+            }
+            store_vec(d, d_v * s_v, dst, x);
         }
     }
 );
@@ -183,14 +283,27 @@ simd_function!(
         let dst = &mut dst[..xsize];
         let src = &src[..xsize];
         let weight = &weight[..xsize];
-        let maybe_clamp_vec = |v: D::F32Vec| if clamp { v.max(zero).min(one) } else { v };
-        for k in 0..xsize.div_ceil(lanes) {
-            let x = k * lanes;
-            let w = maybe_clamp_vec(load_vec(d, weight, x));
+        let full_len = xsize - xsize % lanes;
+        for x in (0..full_len).step_by(lanes) {
+            let mut w = D::F32Vec::load(d, &weight[x..]);
+            if clamp {
+                w = w.max(zero).min(one);
+            }
+            let dst_v = D::F32Vec::load(d, &dst[x..]);
+            let src_v = D::F32Vec::load(d, &src[x..]);
+            let (unweighted, weighted) = if fg_on_top { (dst_v, src_v) } else { (src_v, dst_v) };
+            weighted.mul_add(w, unweighted).store(&mut dst[x..]);
+        }
+        if full_len < xsize {
+            let x = full_len;
+            let mut w = load_vec(d, weight, x);
+            if clamp {
+                w = w.max(zero).min(one);
+            }
             let dst_v = load_vec(d, dst, x);
             let src_v = load_vec(d, src, x);
             let (unweighted, weighted) = if fg_on_top { (dst_v, src_v) } else { (src_v, dst_v) };
-            store_vec(d, unweighted + weighted * w, dst, x);
+            store_vec(d, weighted.mul_add(w, unweighted), dst, x);
         }
     }
 );
@@ -349,7 +462,10 @@ pub fn perform_blending(
                 }
             }
             PatchBlendMode::Mul => {
-                mul(ec_out, &fg[3 + i][..xsize], xsize, clamp);
+                mul(ec_out, &fg[3 + i][..xsize], xsize, clamp, BlendOrder::Above);
+            }
+            PatchBlendMode::MulBelow => {
+                mul(ec_out, &fg[3 + i][..xsize], xsize, clamp, BlendOrder::Below);
             }
             PatchBlendMode::Replace => {
                 ec_out.copy_from_slice(&fg[3 + i][..xsize]);
@@ -451,7 +567,24 @@ pub fn perform_blending(
         }
         PatchBlendMode::Mul => {
             for c in 0..3 {
-                mul(bg_color[c], &fg[c][..xsize], xsize, clamp);
+                mul(
+                    bg_color[c],
+                    &fg[c][..xsize],
+                    xsize,
+                    clamp,
+                    BlendOrder::Above,
+                );
+            }
+        }
+        PatchBlendMode::MulBelow => {
+            for c in 0..3 {
+                mul(
+                    bg_color[c],
+                    &fg[c][..xsize],
+                    xsize,
+                    clamp,
+                    BlendOrder::Below,
+                );
             }
         }
         PatchBlendMode::Replace => {
@@ -467,15 +600,10 @@ pub fn perform_blending(
 
 #[cfg(test)]
 mod tests {
-    fn clamp(x: f32) -> f32 {
-        x.clamp(0.0, 1.0)
-    }
-
     mod perform_blending_tests {
         use test_log::test;
 
         use super::super::*;
-        use super::*;
         use crate::headers::bit_depth::BitDepth;
         use crate::tests::assert_close;
 
@@ -532,11 +660,6 @@ mod tests {
         // For kAlphaWeightedAdd modes: Co = Cb + Cs * As
         fn expected_alpha_weighted_add(c_bg: f32, c_fg: f32, fg_a: f32) -> f32 {
             c_bg + c_fg * fg_a
-        }
-
-        // For kMul mode: Co = Cb * Cs
-        fn expected_mul_blend(c_bg: f32, c_fg: f32) -> f32 {
-            c_bg * c_fg
         }
 
         #[test]
@@ -803,38 +926,40 @@ mod tests {
 
         #[test]
         fn test_color_mul_with_clamp() {
-            let mut bg_r = [0.5];
-            let mut bg_g = [0.8];
-            let mut bg_b = [1.0];
-            let fg_r = [1.5];
-            let fg_g = [-0.2];
-            let fg_b = [0.5]; // fg values will be clamped
-            let expected_r = [expected_mul_blend(bg_r[0], clamp(fg_r[0]))]; // 0.5 * 1.0 = 0.5
-            let expected_g = [expected_mul_blend(bg_g[0], clamp(fg_g[0]))]; // 0.8 * 0.0 = 0.0
-            let expected_b = [expected_mul_blend(bg_b[0], clamp(fg_b[0]))]; // 1.0 * 0.5 = 0.5
-
-            let mut bg_channels: [&mut [f32]; 3] = [&mut bg_r, &mut bg_g, &mut bg_b];
-            let fg_channels: [&[f32]; 3] = [&fg_r, &fg_g, &fg_b];
-
-            let color_blending = PatchBlending {
-                mode: PatchBlendMode::Mul,
-                alpha_channel: 0, // Not used
-                clamp: true,      // Clamp fg values
-            };
-            let ec_blending: [PatchBlending; 0] = [];
-            let extra_channel_info: [ExtraChannelInfo; 0] = [];
-
+            let (mut bg_r, mut bg_g, mut bg_b) = ([0.5], [0.8], [1.0]);
+            let (fg_r, fg_g, fg_b) = ([1.5], [-0.2], [0.5]);
             blend(
-                &mut bg_channels,
-                &fg_channels,
-                &color_blending,
-                &ec_blending,
-                &extra_channel_info,
+                &mut [&mut bg_r, &mut bg_g, &mut bg_b],
+                &[&fg_r, &fg_g, &fg_b],
+                &PatchBlending {
+                    mode: PatchBlendMode::Mul,
+                    alpha_channel: 0,
+                    clamp: true,
+                },
+                &[],
+                &[],
             );
+            assert_close!(all, &bg_r, &[0.5], ABS_DELTA);
+            assert_close!(all, &bg_g, &[0.0], ABS_DELTA);
+            assert_close!(all, &bg_b, &[0.5], ABS_DELTA);
 
-            assert_close!(all, &bg_r, &expected_r, ABS_DELTA);
-            assert_close!(all, &bg_g, &expected_g, ABS_DELTA);
-            assert_close!(all, &bg_b, &expected_b, ABS_DELTA);
+            // MulBelow clamps bg instead of fg (used by frame blending where bg is the new frame).
+            let (mut bg_r, mut bg_g, mut bg_b) = ([1.5], [-0.2], [0.5]);
+            let (fg_r, fg_g, fg_b) = ([0.5], [2.0], [1.5]);
+            blend(
+                &mut [&mut bg_r, &mut bg_g, &mut bg_b],
+                &[&fg_r, &fg_g, &fg_b],
+                &PatchBlending {
+                    mode: PatchBlendMode::MulBelow,
+                    alpha_channel: 0,
+                    clamp: true,
+                },
+                &[],
+                &[],
+            );
+            assert_close!(all, &bg_r, &[0.5], ABS_DELTA);
+            assert_close!(all, &bg_g, &[0.0], ABS_DELTA);
+            assert_close!(all, &bg_b, &[0.75], ABS_DELTA);
         }
 
         #[test]

@@ -91,6 +91,8 @@ pub(super) struct SmallBuffer {
     range: Range<usize>,
     consumed: u64,
     bit_offset: u8,
+    #[cfg(feature = "allow-decoding-invalid-files")]
+    pub(super) workarounds: crate::api::InvalidFileWorkarounds,
 }
 
 impl SmallBuffer {
@@ -111,7 +113,11 @@ impl SmallBuffer {
             if self.range.len() >= self.buf.len() / 2 {
                 break;
             }
-            let num = get_input(&mut [IoSliceMut::new(&mut self.buf[self.range.end..])])?;
+            let num = match get_input(&mut [IoSliceMut::new(&mut self.buf[self.range.end..])]) {
+                Ok(num) => num,
+                Err(crate::error::Error::OutOfBounds(_)) if total > 0 => break,
+                Err(e) => return Err(e),
+            };
             total += num;
             self.range.end += num;
             if num == 0 {
@@ -162,6 +168,8 @@ impl SmallBuffer {
             range: 0..0,
             consumed: 0,
             bit_offset: 0,
+            #[cfg(feature = "allow-decoding-invalid-files")]
+            workarounds: Default::default(),
         }
     }
 
@@ -190,6 +198,10 @@ impl SmallBuffer {
         mut fun: impl FnMut(&mut BitReader, &mut usize) -> JxlResult<T>,
     ) -> JxlResult<T> {
         let mut br = BitReader::new(self);
+        #[cfg(feature = "allow-decoding-invalid-files")]
+        {
+            br.workarounds = self.workarounds;
+        }
         br.skip_bits(self.bit_offset as usize)?;
         let mut bits = br.total_bits_read();
         let ret = fun(&mut br, &mut bits);

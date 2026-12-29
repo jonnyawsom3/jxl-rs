@@ -153,18 +153,17 @@ impl AnsHistogramInfo {
         let mut acc = 0;
         let mut prev_dist = 0u16;
         for (idx, code) in dist.iter_mut().enumerate() {
+            if repeat_range_idx < num_repeat_ranges && repeat_ranges[repeat_range_idx].1 == idx {
+                repeat_range_idx += 1;
+            }
             if repeat_range_idx < num_repeat_ranges && repeat_ranges[repeat_range_idx].0 <= idx {
-                if repeat_ranges[repeat_range_idx].1 == idx {
-                    repeat_range_idx += 1;
-                } else {
-                    *code = prev_dist;
-                    acc += *code;
-                    // dist[omit_pos] > 0
-                    if acc >= SUM_PROBS {
-                        return Err(Error::InvalidAnsHistogram);
-                    }
-                    continue;
+                *code = prev_dist;
+                acc += *code;
+                // dist[omit_pos] > 0
+                if acc >= SUM_PROBS {
+                    return Err(Error::InvalidAnsHistogram);
                 }
+                continue;
             }
 
             if *code == 0 {
@@ -193,6 +192,7 @@ impl AnsHistogramInfo {
         Ok(alphabet_size)
     }
 
+    #[inline(never)]
     fn build_alias_map(
         alphabet_size: usize,
         log_bucket_size: usize,
@@ -388,7 +388,7 @@ impl AnsCodes {
         let bucket_mask = (1u32 << log_bucket_size) - 1;
         let table_size = 1usize << log_alpha_size;
         let mut buckets = vec![Bucket::default(); num * table_size];
-        let mut working_buckets = Box::new([WorkingBucket::default(); 256]);
+        let mut working_buckets = crate::util::box_array(WorkingBucket::default());
         let mut histograms = Vec::with_capacity(num);
         for bkt in buckets.chunks_exact_mut(table_size) {
             let info =
