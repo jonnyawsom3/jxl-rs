@@ -184,7 +184,7 @@ impl Frame {
             return Ok(false);
         }
         if !((self.header.has_lf_frame() && self.header.frame_type == FrameType::RegularFrame)
-            || (self.header.frame_type == FrameType::LFFrame && self.header.lf_level == 1))
+            || (self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0))
         {
             return Ok(false);
         }
