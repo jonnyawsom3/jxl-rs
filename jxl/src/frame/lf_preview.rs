@@ -75,21 +75,23 @@ fn upsample_lf_region(
                 src_size.1 + LF_ROW_OFFSET + 2,
                 2,
             );
-            let mut output_channels = ChannelsMut::from_row_buffers(
-                std::slice::from_mut(&mut output_rows),
-                x0_off,
-                y * 8,
-                8,
-            );
+            {
+                let mut output_channels = ChannelsMut::from_row_buffers(
+                    std::slice::from_mut(&mut output_rows),
+                    x0_off,
+                    y * 8,
+                    8,
+                );
 
-            upsample_stage.process_row_chunk(
-                (0, 0),
-                src_size.0,
-                &input_channels,
-                &mut output_channels,
-                None,
-                false,
-            );
+                upsample_stage.process_row_chunk(
+                    (0, 0),
+                    src_size.0,
+                    &input_channels,
+                    &mut output_channels,
+                    None,
+                    false,
+                );
+            }
 
             for dy in 0..8 {
                 let output_y = y * 8 + dy;
@@ -272,6 +274,7 @@ impl Frame {
                 save_stage.save_lowmem(
                     &input_channels,
                     &mut scratch,
+                    output_buffers,
                     upsampled_rect.size,
                     uy,
                     upsampled_rect.origin,
