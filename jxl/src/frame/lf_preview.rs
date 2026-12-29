@@ -155,6 +155,7 @@ impl Frame {
             RowBuffer::new(DataTypeTag::F32, 0, 0, 0, ulen)?,
             RowBuffer::new(DataTypeTag::F32, 0, 0, 0, ulen)?,
         ];
+        
         let upsample_stage = Upsample8x::new(&self.decoder_state.file_header.transform_data, 0);
 
         let mut stage_color_info = output_color_info.clone();
@@ -166,6 +167,7 @@ impl Frame {
             RowBuffer::new(DataTypeTag::F32, 2, 0, 0, len)?,
             RowBuffer::new(DataTypeTag::F32, 2, 0, 0, len)?,
         ];
+        
         // Converted to RGB in place.
         let mut upsampled_rows = [
             RowBuffer::new(DataTypeTag::F32, 0, 3, 3, ulen)?,
@@ -177,12 +179,15 @@ impl Frame {
 
         let x0 = rect.origin.0;
         let x1 = rect.end().0;
+        
         let y0 = rect.origin.1 as isize - 2;
         let y1 = rect.end().1 as isize + 2;
+        
         let lf_size = src[0].size();
 
         for yy in y0..y1 {
             let sy = mirror(yy, lf_size.1);
+            
             // Fill in input.
             for c in 0..3 {
                 let bufy = (yy + LF_ROW_OFFSET as isize) as usize;
@@ -195,12 +200,14 @@ impl Frame {
                 row[off + len] = srow[mirror(x1 as isize, lf_size.0)];
                 row[off + len + 1] = srow[mirror(x1 as isize + 1, lf_size.0)];
             }
+            
             if yy < y0 + 4 {
                 continue;
             }
 
             let y = yy as usize - 2;
             let output_y = upsampled_rect.origin.1 + (y - rect.origin.1) * 8;
+            
             // Upsample.
             for c in 0..3 {
                 let x0_off = RowBuffer::x0_offset::<f32>();
@@ -218,6 +225,7 @@ impl Frame {
                     output_y,
                     8,
                 );
+                
                 upsample_stage.process_row_chunk(
                     (0, 0),
                     len,
@@ -227,6 +235,7 @@ impl Frame {
                     false,
                 );
             }
+            
             // un-XYB and save.
             for dy in 0..8 {
                 let uy = output_y + dy;
@@ -239,12 +248,14 @@ impl Frame {
                     &mut b.get_row_mut(uy)[off..],
                 ];
                 xyb_stage.process_row_chunk((0, 0), ulen, &mut rows, None, false);
+                
                 let input_channels = match color_type {
                     JxlColorType::Bgr | JxlColorType::Bgra => {
                         [&upsampled_rows[2], &upsampled_rows[1], &upsampled_rows[0]]
                     }
                     _ => [&upsampled_rows[0], &upsampled_rows[1], &upsampled_rows[2]],
                 };
+                
                 save_stage.save_lowmem(
                     &input_channels,
                     &mut scratch,
@@ -288,6 +299,7 @@ impl Frame {
         }) else {
             return Ok(false);
         };
+        
         let image_metadata = &self.decoder_state.file_header.image_metadata;
         if !image_metadata.xyb_encoded || !image_metadata.extra_channel_info.is_empty() {
             // We only render LF frames for XYB VarDCT images with no extra channels.
@@ -304,10 +316,11 @@ impl Frame {
                 JxlColorType::Rgb | JxlColorType::Rgba | JxlColorType::Bgr | JxlColorType::Bgra,
             )
         {
-            // We only render color data, and only to 3- or 4-channel output buffers.
+            // We only render color data, and only to 3- or 4- channel output buffers.
             return Ok(false);
         }
         let (xsize, ysize) = self.decoder_state.file_header.codestream_image_size();
+        
         let groups = std::mem::take(&mut self.lf_preview_dirty_groups);
         if groups.is_empty() {
             return Ok(false);
@@ -318,6 +331,7 @@ impl Frame {
             .map(|g| self.header.group_rect(g))
             .collect();
         let regions = &regions_storage[..];
+        
         let orientation = if self.decoder_state.adjust_orientation {
             image_metadata.orientation
         } else {
@@ -367,6 +381,7 @@ impl Frame {
                 &output_tf,
             )
         })?;
+        
         Ok(!regions.is_empty())
     }
 }
