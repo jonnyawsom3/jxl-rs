@@ -67,8 +67,9 @@ fn upsample_lf_patch(
                 }
             }
 
+            let input_row_ref = &input_rows[c];
             let input_channels = Channels::from_row_buffers(
-                std::slice::from_ref(&input_rows[c]),
+                std::slice::from_ref(&input_row_ref),
                 off,
                 global_y + 8,
                 src_full_size.1 + 10,
