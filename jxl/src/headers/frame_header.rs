@@ -113,6 +113,19 @@ impl Passes {
         }
     }
 
+    pub fn num_passes_for_downsampling(&self, target_ds: usize) -> usize {
+        if target_ds <= 1 {
+            return self.num_passes as usize;
+        }
+        self.downsample
+            .iter()
+            .zip(self.last_pass.iter())
+            .filter(|&(&ds, _)| ds as usize <= target_ds)
+            .map(|(_, &last_pass)| (last_pass as usize + 1).min(self.num_passes as usize))
+            .min()
+            .unwrap_or(self.num_passes as usize)
+    }
+
     /// Returns the progressive status reached when HF pass `pass` (in `0..num_passes`)
     /// completes across all groups, if `pass` completes a progressive milestone.
     pub fn pass_status(&self, pass: usize) -> Option<JxlProgressiveStatus> {
@@ -498,6 +511,10 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub fn has_crop(&self) -> bool {
+        self.have_crop
+    }
+
     pub fn log_group_dim(&self) -> usize {
         (GROUP_DIM.ilog2() - 1 + self.group_size_shift) as usize
     }

@@ -317,20 +317,22 @@ impl Frame {
         pipeline_mut!(self, p, p.render_outside_frame(&buffer_splitter)?);
 
         let should_render_non_final = self.allow_rendering_before_last_pass() && do_flush;
+        let max_passes = self.max_needed_passes();
 
         let modular_global = &mut self.lf_global.as_mut().unwrap().modular_global;
+        let has_skipped_hf = modular_global.has_skipped_hf_channels();
         modular_global.set_pipeline_used_channels(pipeline_mut!(self, p, p.used_channel_mask()));
 
         // STEP 1: figure out what modular buffers will be finalized during this decode, and mark them
         // as such.
+        let mut finished_skipped_hf_groups = Vec::new();
         for (group, passes) in groups.iter() {
             self.group_status.need_vardct_flush.insert(*group);
             self.group_status.need_modular_flush.insert(*group);
+            let all_needed_done =
+                max_passes == 0 || passes.last().is_some_and(|x| x.0 + 1 >= max_passes);
             if self.header.encoding == Encoding::VarDCT {
-                let status = if passes
-                    .last()
-                    .is_some_and(|x| x.0 + 1 >= self.header.passes.num_passes as usize)
-                {
+                let status = if all_needed_done {
                     DataStatus::Final
                 } else {
                     DataStatus::Partial
@@ -350,7 +352,7 @@ impl Frame {
                                     self.group_status.progressive_status.max(Some(s));
                             }
                         } else if self.header.frame_type == FrameType::LFFrame
-                            && self.header.lf_level == 1
+                            && self.header.lf_level > 0
                             && *pass + 1 == self.header.passes.num_passes as usize
                         {
                             self.group_status.progressive_status =
@@ -358,6 +360,9 @@ impl Frame {
                         }
                     }
                 }
+            }
+            if has_skipped_hf && all_needed_done && !should_render_non_final {
+                finished_skipped_hf_groups.push(*group);
             }
         }
 
@@ -391,16 +396,39 @@ impl Frame {
         }
 
         let has_decoded_data = match self.header.encoding {
-            Encoding::VarDCT => self.lf_finalized || self.header.has_lf_frame(),
+            Encoding::VarDCT => self.lf_finalized || self.header.has_lf_frame() || max_passes == 0,
             Encoding::Modular => modular_global.has_decoded_data(),
         };
 
-        // If section0 data is dirty, re-render everything.
+        // Groups outside the requested crop do not need to be passed to the render pipeline.
+        let has_cross_group_deps = modular_global.has_cross_group_deps();
+        for g in 0..self.header.num_groups() {
+            if !Self::needed_hf_group_with(
+                &self.header,
+                &self.decoder_state,
+                has_cross_group_deps,
+                g,
+            ) {
+                for c in 0..self.group_status.channel_status[g].len() {
+                    self.group_status.update_status(g, c, DataStatus::Final);
+                }
+                pipeline_mut!(self, p, p.mark_group_skipped(g));
+            }
+        }
+
+        // If section0 data is dirty, re-render every group that intersects the crop and its halo.
         if !self.section0_render_up_to_date && has_decoded_data {
             self.section0_render_up_to_date = true;
             for g in 0..self.header.num_groups() {
-                self.group_status.need_vardct_flush.insert(g);
-                self.group_status.need_modular_flush.insert(g);
+                if Self::needed_hf_group_with(
+                    &self.header,
+                    &self.decoder_state,
+                    has_cross_group_deps,
+                    g,
+                ) {
+                    self.group_status.need_vardct_flush.insert(g);
+                    self.group_status.need_modular_flush.insert(g);
+                }
             }
         }
 
@@ -433,6 +461,11 @@ impl Frame {
                     modular_global.request_rerender(&self.header, group);
                 }
             }
+        } else {
+            for group in finished_skipped_hf_groups {
+                self.group_status.need_modular_flush.remove(&group);
+                modular_global.request_rerender(&self.header, group);
+            }
         }
 
         let largest_group_area = (self.header.group_dim().min(self.header.size().0) as u64
@@ -454,6 +487,7 @@ impl Frame {
         // STEP 3: Make sure modular_global is ready to run, and prepare the list of
         // all the decoding/rendering steps that we want to run.
         modular_global.prepare_render(&self.header, |g, c, is_final| {
+            let is_final = is_final || (has_skipped_hf && !should_render_non_final);
             let sz = self.header.group_rect(g).size;
             weighted_work_area += sz.0 as u64 * sz.1 as u64;
             self.group_status.update_status(
@@ -529,6 +563,7 @@ impl Frame {
         // STEP 4: actually run the steps.
 
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
+            let complete = complete || (has_skipped_hf && !should_render_non_final);
             self.set_modular_render_input(
                 chan,
                 group,
@@ -591,7 +626,7 @@ impl Frame {
         self.reference_frame_data = reference_frame_data;
         self.lf_frame_data = lf_frame_data;
 
-        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level == 1 {
+        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0 {
             let (gsx, gsy) = self.header.size_groups();
             let group_dim = self.header.group_dim();
             for r in &regions {
@@ -653,6 +688,16 @@ impl Frame {
         buffer_recycler: Arc<crate::image::BufferRecycler>,
     ) -> Result<Box<T>> {
         let upsampling_shift = frame_header.upsampling.ilog2();
+        let effective_upsampling = Self::effective_upsampling_div(frame_header, decoder_state);
+        let local_shift = (decoder_state.output_downsampling_shift as usize)
+            .saturating_sub(3 * frame_header.lf_level as usize);
+        let rem_shift = local_shift.saturating_sub(effective_upsampling.ilog2() as usize);
+        let skip_filters = Self::is_leaf_frame(frame_header) && rem_shift > 0;
+        // Keep the pipeline in full-resolution frame coordinates. The decoder's input
+        // buffers already carry their upsampling shift, and the pipeline accounts for it
+        // when downsampling the requested output.
+        let pipeline_size = frame_header.size_upsampled();
+        let pipeline_upsampling_shift = upsampling_shift as usize;
         let needs_full_resolution_save = frame_header.needs_full_resolution_save();
         let needs_full_resolution_blending =
             frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
@@ -730,8 +775,8 @@ impl Frame {
         channel_output_downsamples.extend(std::iter::repeat_n(0, num_temp_channels));
         let mut pipeline = RenderPipelineBuilder::<T>::new(
             &channel_types,
-            frame_header.size_upsampled(),
-            upsampling_shift as usize,
+            pipeline_size,
+            pipeline_upsampling_shift,
             frame_header.log_group_dim(),
             buffer_recycler,
         )
@@ -788,7 +833,7 @@ impl Frame {
         }
 
         let filters = &frame_header.restoration_filter;
-        if filters.gab && can_render_features {
+        if filters.gab && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(GaborishStage::new(
                 [
                     filters.gab_x_weight1,
@@ -804,7 +849,7 @@ impl Frame {
         }
 
         let rf = &frame_header.restoration_filter;
-        if rf.epf_iters >= 3 && can_render_features {
+        if rf.epf_iters >= 3 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf0Stage::new(
                 rf.epf_pass0_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -812,7 +857,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 1 && can_render_features {
+        if rf.epf_iters >= 1 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf1Stage::new(
                 1.0,
                 rf.epf_border_sad_mul,
@@ -820,7 +865,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 2 && can_render_features {
+        if rf.epf_iters >= 2 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf2Stage::new(
                 rf.epf_pass2_sigma_scale,
                 rf.epf_border_sad_mul,

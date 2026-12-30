@@ -464,7 +464,7 @@ impl CodestreamParser {
                     } else {
                         self.downsampling_shift
                     };
-                    let crop_region = if is_preview {
+                    let output_crop_region = if is_preview {
                         let preview = file_header.image_metadata.preview.as_ref().unwrap();
                         Rect {
                             origin: (0, 0),
@@ -472,8 +472,9 @@ impl CodestreamParser {
                         }
                     } else {
                         self.crop_region
-                            .downsample_ceil((downsampling_shift, downsampling_shift))
                     };
+                    let crop_region = output_crop_region
+                        .downsample_ceil((downsampling_shift, downsampling_shift));
                     self.frame_info.make_frame(
                         &mut self.local_buffer,
                         toc,
@@ -485,6 +486,7 @@ impl CodestreamParser {
                         level5_limits,
                         downsampling_shift,
                         crop_region,
+                        output_crop_region,
                     )?;
 
                     if !matches!(process_mode, ProcessMode::Skip(..)) {

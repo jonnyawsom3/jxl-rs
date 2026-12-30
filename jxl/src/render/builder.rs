@@ -173,7 +173,7 @@ impl<Pipeline: RenderPipeline> RenderPipelineBuilder<Pipeline> {
 
     pub fn with_channel_output_downsamples(mut self, levels: Vec<u8>) -> Self {
         assert_eq!(levels.len(), self.shared.num_channels());
-        debug_assert!(levels.iter().all(|&level| level <= 3));
+        debug_assert!(levels.iter().all(|&level| level <= 6));
         self.shared.channel_output_downsamples = levels;
         self
     }

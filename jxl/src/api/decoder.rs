@@ -197,7 +197,7 @@ impl JxlDecoder {
 
     /// Sets the downsampling shift for decoding.
     ///
-    /// The downsampling shift is an integer between 0 and 3 (both inclusive). If set above 0, the
+    /// The downsampling shift is an integer between 0 and 6 (both inclusive). If set above 0, the
     /// decoder will render the final image downsampled by `2^shift` times.
     ///
     /// This method may fail if crop region becomes unaligned when downsampling shift is changed
@@ -213,7 +213,7 @@ impl JxlDecoder {
                 "cannot change downsampling shift after first frame header",
             ));
         }
-        if shift > 3 {
+        if shift > 6 {
             return Err(Error::InvalidOutputDownsamplingShift(shift));
         }
         let crop = self.codestream_parser.crop_region;

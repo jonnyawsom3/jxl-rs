@@ -36,6 +36,7 @@ struct SectionState {
     lf_global_done: bool,
     remaining_lf: usize,
     hf_global_done: bool,
+    hf_groups_done: bool,
     completed_passes: Vec<u8>,
     lf_global_flush_len: usize,
 }
@@ -46,6 +47,7 @@ impl SectionState {
             lf_global_done: false,
             remaining_lf: num_lf_groups,
             hf_global_done: false,
+            hf_groups_done: false,
             completed_passes: vec![0; num_groups],
             lf_global_flush_len: 0,
         }
@@ -252,6 +254,7 @@ impl FrameInfo {
         level5_limits: bool,
         downsampling_shift: u8,
         output_viewport: Rect,
+        output_crop_region: Rect,
     ) -> Result<()> {
         self.section_size = toc.entries.iter().map(|x| *x as u64).sum();
         self.ready_section_data = 0;
@@ -285,9 +288,12 @@ impl FrameInfo {
                         level5_limits,
                         downsampling_shift,
                         output_viewport,
+                        output_crop_region,
                     )
                 });
             decoder_state.level5_limits = level5_limits;
+            decoder_state.output_crop_region = output_crop_region;
+            decoder_state.output_viewport = output_viewport;
             decoder_state.keep_slots(std::mem::replace(&mut self.keep_slots, [true; 8]));
             let mut frame = Frame::from_header_and_toc(
                 self.frame_header.take().unwrap(),
@@ -504,6 +510,11 @@ impl FrameInfo {
     ) -> Result<bool> {
         let mut br = frame.decoder_state.bit_reader(buf);
         frame.decode_lf_global(&mut br, !is_complete)?;
+        let max_passes = if is_complete {
+            frame.max_needed_passes()
+        } else {
+            frame.header.passes.num_passes as usize
+        };
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
@@ -515,15 +526,23 @@ impl FrameInfo {
                 &mut br,
                 lf_splitter.as_ref(),
                 hf_meta_splitter.as_ref(),
+                max_passes > 0,
             )?;
         }
         frame.post_decode_lf_group(0);
-        frame.decode_hf_global(&mut br)?;
+        if max_passes > 0 {
+            frame.decode_hf_global(&mut br)?;
+        }
         frame.finalize_lf(parallel_runner)?;
+        let group_readers = if max_passes > 0 {
+            vec![(0, vec![(0, br)])]
+        } else {
+            vec![(0, vec![])]
+        };
         frame.decode_and_render_hf_groups(
             output_buffers,
             pixel_format,
-            vec![(0, vec![(0, br)])],
+            group_readers,
             do_flush,
             output_profile,
             parallel_runner,
@@ -577,6 +596,22 @@ impl FrameInfo {
             return Ok(data_for_next_section);
         }
 
+        let max_passes = frame.max_needed_passes();
+        let need_hf_meta = max_passes > 0;
+        let mut skipped_lf_groups = 0;
+        self.lf_sections.retain(|lf_section| {
+            let Section::Lf { group } = lf_section.section else {
+                unreachable!()
+            };
+            if frame.needed_lf_group(group) {
+                true
+            } else {
+                skipped_lf_groups += 1;
+                false
+            }
+        });
+        self.section_state.remaining_lf -= skipped_lf_groups;
+
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
@@ -600,6 +635,7 @@ impl FrameInfo {
                         &mut decoder_state.bit_reader(&lf_section.data),
                         lf_splitter.as_ref(),
                         hf_meta_splitter.as_ref(),
+                        need_hf_meta,
                     )?;
                     Ok(())
                 },
@@ -625,7 +661,9 @@ impl FrameInfo {
         }
 
         if let Some(hf_global) = self.hf_global_section.take() {
-            frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
+            if max_passes > 0 {
+                frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
+            }
             self.section_state.hf_global_done = true;
         }
 
@@ -633,11 +671,59 @@ impl FrameInfo {
             return Ok(data_for_next_section);
         }
 
+        if max_passes == 0 {
+            for group in self.candidate_hf_sections.drain() {
+                for section in self.hf_sections[group].iter_mut() {
+                    *section = None;
+                }
+            }
+            if !self.section_state.hf_groups_done {
+                self.section_state.hf_groups_done = true;
+                let group_readers: Vec<_> = (0..frame.header().num_groups())
+                    .filter(|&g| frame.needed_hf_group(g))
+                    .map(|g| (g, vec![]))
+                    .collect();
+                self.pixels_dirty |= frame.decode_and_render_hf_groups(
+                    &mut output_buffers,
+                    pixel_format,
+                    group_readers,
+                    false,
+                    output_profile,
+                    parallel_runner,
+                )?;
+            }
+            return Ok(data_for_next_section);
+        }
+
+        if frame.has_skipped_hf_channels() {
+            for &group in &self.candidate_hf_sections {
+                if !frame.needed_hf_group(group) {
+                    for section in self.hf_sections[group].iter_mut() {
+                        *section = None;
+                    }
+                } else {
+                    for pass in max_passes..self.hf_sections[group].len() {
+                        self.hf_sections[group][pass] = None;
+                    }
+                }
+            }
+            let all_ready = (0..self.hf_sections.len()).all(|group| {
+                !frame.needed_hf_group(group)
+                    || (self.section_state.completed_passes[group] as usize..max_passes)
+                        .all(|pass| self.hf_sections[group][pass].is_some())
+            });
+            if !all_ready {
+                return Ok(data_for_next_section);
+            }
+        }
+
         let mut group_readers = vec![];
         let mut processed_groups = vec![];
 
         let mut check_group = |g: usize| {
             let mut sections = vec![];
+            let needed = frame.needed_hf_group(g);
+            let mut advanced = false;
             for (pass, grp) in self.hf_sections[g]
                 .iter()
                 .enumerate()
@@ -647,10 +733,15 @@ impl FrameInfo {
                     break;
                 };
                 self.section_state.completed_passes[g] += 1;
-                sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
+                advanced = true;
+                if needed && pass < max_passes {
+                    sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
+                }
             }
             if !sections.is_empty() {
                 group_readers.push((g, sections));
+            }
+            if advanced {
                 processed_groups.push(g);
             }
         };
@@ -671,19 +762,28 @@ impl FrameInfo {
             self.candidate_hf_sections.clear();
         }
 
-        self.pixels_dirty |= frame.decode_and_render_hf_groups(
-            &mut output_buffers,
-            pixel_format,
-            group_readers,
-            false,
-            output_profile,
-            parallel_runner,
-        )?;
+        if !group_readers.is_empty() || !self.section_state.hf_groups_done {
+            self.pixels_dirty |= frame.decode_and_render_hf_groups(
+                &mut output_buffers,
+                pixel_format,
+                group_readers,
+                false,
+                output_profile,
+                parallel_runner,
+            )?;
+        }
 
         for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
                 self.hf_sections[g][i as usize] = None;
             }
+        }
+
+        if (0..self.hf_sections.len()).all(|group| {
+            !frame.needed_hf_group(group)
+                || self.section_state.completed_passes[group] as usize >= max_passes
+        }) {
+            self.section_state.hf_groups_done = true;
         }
 
         Ok(data_for_next_section)
@@ -696,6 +796,9 @@ impl FrameInfo {
         pixel_format: &JxlPixelFormat,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<()> {
+        if self.section_state.hf_groups_done {
+            return Ok(());
+        }
         let Some(frame) = self.frame.as_mut() else {
             return Ok(());
         };
