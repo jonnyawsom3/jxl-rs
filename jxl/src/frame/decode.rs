@@ -509,7 +509,7 @@ impl Frame {
             let rem_shift = Self::local_downsampling_shift(&self.header, &self.decoder_state)
                 .saturating_sub(effective_upsampling.ilog2() as usize);
             let ds_shift = if Self::can_skip_downsampling_data(&self.header) {
-                rem_shift.min(3)
+                rem_shift
             } else {
                 0
             };
@@ -872,11 +872,13 @@ impl Frame {
             && !self.header.has_noise()
             && self.max_needed_passes() == 0
         {
-            let requested_lf_level = (self.decoder_state.output_downsampling_shift as usize / 3)
-                .min(self.decoder_state.lf_frames.len());
-            (1..=requested_lf_level)
-                .rev()
-                .find(|&level| self.decoder_state.lf_frames[level - 1].is_some())
+            // Keep the established 1:8 path below (upsample_lf_group + the
+            // render pipeline's downsampling). The 1:64 path can use the
+            // matching second LF frame directly, without an upsample/downsample
+            // round trip.
+            (self.decoder_state.output_downsampling_shift == 6
+                && self.decoder_state.lf_frames.get(1).is_some_and(|frame| frame.is_some()))
+                .then_some(2)
         } else {
             None
         };
@@ -919,32 +921,29 @@ impl Frame {
         };
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
-        let use_lf_upsample = self.group_status.channel_status[group][0] == DataStatus::Zero
-            || self.max_needed_passes() == 0;
-        if use_lf_upsample && render_vardct {
-            if let Some(level) = direct_lf_level {
-                info!(
-                    "Using native 1:{} LF samples for group {group}",
-                    1usize << (3 * level)
-                );
-                copy_lf_group_native(
-                    group,
-                    pixels.as_mut().unwrap(),
-                    lf_image,
-                    &self.header,
-                    level,
-                );
-            } else {
-                info!("Upsampling LF for group {group}");
-                upsample_lf_group(
-                    group,
-                    pixels.as_mut().unwrap(),
-                    lf_image,
-                    &self.header,
-                    &self.decoder_state.file_header.transform_data,
-                    &mut vardct_buffers,
-                )?;
-            }
+        let use_lf_upsample = self.group_status.channel_status[group][0] == DataStatus::Zero;
+        if render_vardct && let Some(level) = direct_lf_level {
+            info!(
+                "Using native 1:{} LF samples for group {group}",
+                1usize << (3 * level)
+            );
+            copy_lf_group_native(
+                group,
+                pixels.as_mut().unwrap(),
+                lf_image,
+                &self.header,
+                level,
+            );
+        } else if use_lf_upsample && render_vardct {
+            info!("Upsampling LF for group {group}");
+            upsample_lf_group(
+                group,
+                pixels.as_mut().unwrap(),
+                lf_image,
+                &self.header,
+                &self.decoder_state.file_header.transform_data,
+                &mut vardct_buffers,
+            )?;
         } else {
             info!("Decoding VarDCT group {group}");
             vardct_buffers.ensure_allocated()?;

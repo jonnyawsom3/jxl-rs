@@ -152,6 +152,177 @@ struct ModularBufferInfo {
     storage: ModularStorage,
 }
 
+// Collect the coded inputs under a transform output. This is used when a
+// squeeze residual is below the requested output resolution: the complete
+// residual branch can then be omitted, even when it contains multiple
+// transforms before reaching coded channels.
+fn collect_coded_inputs(
+    start: usize,
+    buffer_info: &[ModularBufferInfo],
+    producers: &[Option<usize>],
+    transform_steps: &[TransformStepChunk],
+    skippable_coded: &mut [bool],
+) {
+    let mut visited = vec![false; buffer_info.len()];
+    let mut stack = vec![start];
+    while let Some(buf) = stack.pop() {
+        if visited[buf] {
+            continue;
+        }
+        visited[buf] = true;
+        if buffer_info[buf].coded_channel_id >= 0 {
+            skippable_coded[buf] = true;
+            continue;
+        }
+        let Some(step_idx) = producers[buf] else {
+            continue;
+        };
+        match &transform_steps[step_idx].step {
+            transforms::step::TransformStep::Rct { buf_in, .. } => {
+                stack.extend(buf_in.iter().copied());
+            }
+            transforms::step::TransformStep::Palette {
+                buf_in, buf_pal, ..
+            } => {
+                stack.push(*buf_in);
+                stack.push(*buf_pal);
+            }
+            transforms::step::TransformStep::HSqueeze { buf_in, .. }
+            | transforms::step::TransformStep::VSqueeze { buf_in, .. } => {
+                stack.extend(buf_in.iter().copied());
+            }
+            transforms::step::TransformStep::Output { .. } => {}
+        }
+    }
+}
+
+// Determine which squeeze residuals are unnecessary for the requested output
+// resolution. The target is seeded from each output channel's own sampling
+// shift (important for 4:2:0), then propagated backwards through the transform
+// graph. Average inputs are always retained. A squeeze residual is omitted
+// only when the requested output is at least as coarse along that squeeze's
+// axis; detail along the other axis may still be needed for chroma.
+fn find_skippable_hf_channels(
+    buffer_info: &[ModularBufferInfo],
+    transform_steps: &[TransformStepChunk],
+    ds_shift: usize,
+) -> Vec<bool> {
+    let mut producers = vec![None; buffer_info.len()];
+    for (step_idx, step) in transform_steps.iter().enumerate() {
+        match &step.step {
+            transforms::step::TransformStep::Rct { buf_out, .. } => {
+                for &buf in buf_out {
+                    producers[buf] = Some(step_idx);
+                }
+            }
+            transforms::step::TransformStep::Palette { buf_out, .. } => {
+                for &buf in buf_out {
+                    producers[buf] = Some(step_idx);
+                }
+            }
+            transforms::step::TransformStep::HSqueeze { buf_out, .. }
+            | transforms::step::TransformStep::VSqueeze { buf_out, .. } => {
+                producers[*buf_out] = Some(step_idx);
+            }
+            transforms::step::TransformStep::Output { .. } => {}
+        }
+    }
+
+    let mut needed = vec![false; buffer_info.len()];
+    let mut skippable_coded = vec![false; buffer_info.len()];
+    let mut target_shifts = vec![None; buffer_info.len()];
+    let mut stack = Vec::new();
+    for (buf, info) in buffer_info.iter().enumerate() {
+        if info.info.output_channel_idx.is_some() {
+            let (sx, sy) = info.info.shift.unwrap_or((0, 0));
+            stack.push((buf, (sx.saturating_add(ds_shift), sy.saturating_add(ds_shift))));
+        }
+    }
+
+    while let Some((buf, target)) = stack.pop() {
+        let merged = target_shifts[buf].map_or(target, |previous: (usize, usize)| {
+            (previous.0.min(target.0), previous.1.min(target.1))
+        });
+        if target_shifts[buf] == Some(merged) {
+            continue;
+        }
+        target_shifts[buf] = Some(merged);
+
+        if buffer_info[buf].coded_channel_id >= 0 {
+            needed[buf] = true;
+            continue;
+        }
+        let Some(step_idx) = producers[buf] else {
+            continue;
+        };
+        match &transform_steps[step_idx].step {
+            transforms::step::TransformStep::Rct { buf_in, .. } => {
+                stack.extend(buf_in.iter().map(|&input| (input, merged)));
+            }
+            transforms::step::TransformStep::Palette {
+                buf_in, buf_pal, ..
+            } => {
+                stack.push((*buf_in, merged));
+                // Palette data is not spatially downsampled. A zero target
+                // conservatively keeps any coded data used to build it.
+                stack.push((*buf_pal, (0, 0)));
+            }
+            transforms::step::TransformStep::HSqueeze {
+                buf_in, buf_out, ..
+            } => {
+                stack.push((buf_in[0], merged));
+                let residual_info = &buffer_info[buf_in[1]].info;
+                let residual_is_unneeded = residual_info
+                    .shift
+                    .is_some_and(|(sx, _)| sx <= merged.0);
+                if residual_is_unneeded
+                    && !buffer_info[*buf_out].info.followed_by_palette
+                    && !residual_info.followed_by_palette
+                {
+                    collect_coded_inputs(
+                        buf_in[1],
+                        buffer_info,
+                        &producers,
+                        transform_steps,
+                        &mut skippable_coded,
+                    );
+                } else {
+                    stack.push((buf_in[1], merged));
+                }
+            }
+            transforms::step::TransformStep::VSqueeze {
+                buf_in, buf_out, ..
+            } => {
+                stack.push((buf_in[0], merged));
+                let residual_info = &buffer_info[buf_in[1]].info;
+                let residual_is_unneeded = residual_info
+                    .shift
+                    .is_some_and(|(_, sy)| sy <= merged.1);
+                if residual_is_unneeded
+                    && !buffer_info[*buf_out].info.followed_by_palette
+                    && !residual_info.followed_by_palette
+                {
+                    collect_coded_inputs(
+                        buf_in[1],
+                        buffer_info,
+                        &producers,
+                        transform_steps,
+                        &mut skippable_coded,
+                    );
+                } else {
+                    stack.push((buf_in[1], merged));
+                }
+            }
+            transforms::step::TransformStep::Output { .. } => {}
+        }
+    }
+
+    for buf in 0..skippable_coded.len() {
+        skippable_coded[buf] &= !needed[buf];
+    }
+    skippable_coded
+}
+
 impl ModularBufferInfo {
     fn get_grid_idx(
         &self,
@@ -587,31 +758,17 @@ impl FullModularImage {
             section_buffer_indices.iter().map(|s| s.len()).collect();
         let mut has_skipped_hf_channels = false;
         if can_do_partial_render && ds_shift > 0 {
-            let mut skippable_residual = vec![false; buffer_info.len()];
-            for ts in &transform_steps {
-                if let transforms::step::TransformStep::HSqueeze {
-                    buf_in, buf_out, ..
-                }
-                | transforms::step::TransformStep::VSqueeze {
-                    buf_in, buf_out, ..
-                } = &ts.step
-                {
-                    let residual = buf_in[1];
-                    if buffer_info[residual].coded_channel_id >= 0
-                        && !buffer_info[*buf_out].info.followed_by_palette
-                        && buffer_info[residual]
-                            .info
-                            .shift
-                            .is_some_and(|(sx, sy)| sx <= ds_shift && sy <= ds_shift)
-                    {
-                        skippable_residual[residual] = true;
-                    }
-                }
-            }
+            let skippable_hf_channels = find_skippable_hf_channels(
+                &buffer_info,
+                &transform_steps,
+                ds_shift,
+            );
             for section in 2..section_buffer_indices.len() {
                 let indices = &section_buffer_indices[section];
                 let mut keep_len = indices.len();
-                while keep_len > 0 && skippable_residual[indices[keep_len - 1]] {
+                while keep_len > 0
+                    && skippable_hf_channels[indices[keep_len - 1]]
+                {
                     keep_len -= 1;
                 }
                 if keep_len < indices.len() {
