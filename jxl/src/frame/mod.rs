@@ -455,7 +455,14 @@ impl Frame {
         let rem_ds = 1usize << rem_shift;
 
         if self.header.encoding == Encoding::VarDCT {
-            let vardct_passes = if rem_ds >= 8 {
+            // At an 8x output scale, the first HF pass may still carry the
+            // 8x contribution when there is no separate 8x LF frame. Only
+            // omit it when that LF frame is the source for this scale. For
+            // coarser output, the current LF image already contains all data
+            // that can survive the requested downsampling.
+            let vardct_passes = if rem_shift > 3
+                || (rem_shift == 3 && self.has_separate_8x_lf())
+            {
                 0
             } else {
                 self.header.passes.num_passes_for_downsampling(rem_ds)
@@ -576,7 +583,8 @@ impl Frame {
     }
 
     fn has_separate_8x_lf(&self) -> bool {
-        self.header.num_toc_entries() > 1
+        self.header.has_lf_frame()
+            && self.header.num_toc_entries() > 1
             && !(0..self.header.passes.num_passes as usize)
                 .any(|p| self.header.passes.pass_status(p) == Some(JxlProgressiveStatus::Pass8x))
     }

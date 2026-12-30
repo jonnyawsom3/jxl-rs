@@ -872,13 +872,16 @@ impl Frame {
             && !self.header.has_noise()
             && self.max_needed_passes() == 0
         {
-            // Keep the established 1:8 path below (upsample_lf_group + the
-            // render pipeline's downsampling). The 1:64 path can use the
-            // matching second LF frame directly, without an upsample/downsample
-            // round trip.
-            (self.decoder_state.output_downsampling_shift == 6
-                && self.decoder_state.lf_frames.get(1).is_some_and(|frame| frame.is_some()))
-                .then_some(2)
+            // Use the coarsest available LF frame that does not exceed the
+            // requested output scale. This avoids upsampling LF1 to full
+            // resolution only to downsample it again for 1:8, 1:16, or 1:32,
+            // and uses LF2 directly for 1:64 when it is available.
+            let requested_lf_level =
+                (self.decoder_state.output_downsampling_shift as usize / 3)
+                    .min(self.decoder_state.lf_frames.len());
+            (1..=requested_lf_level)
+                .rev()
+                .find(|&level| self.decoder_state.lf_frames[level - 1].is_some())
         } else {
             None
         };
