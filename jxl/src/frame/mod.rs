@@ -385,7 +385,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    // Crop-group pruning and final-frame filter decisions are only safe on the
+    // final level-0 frame, not on intermediate LF frames.
     pub fn is_leaf_frame(header: &FrameHeader) -> bool {
+        !header.can_be_referenced && header.lf_level == 0
+    }
+
+    // Pass and squeeze pruning is relative to each frame's own LF level, so it
+    // also applies to non-referenceable secondary LF frames.
+    fn can_skip_downsampling_data(header: &FrameHeader) -> bool {
         !header.can_be_referenced
     }
 
@@ -429,7 +437,7 @@ impl Frame {
 
     pub fn max_needed_passes(&self) -> usize {
         let num_passes = self.header.passes.num_passes as usize;
-        if !Self::is_leaf_frame(&self.header) {
+        if !Self::can_skip_downsampling_data(&self.header) {
             return num_passes;
         }
 
@@ -446,31 +454,27 @@ impl Frame {
         }
         let rem_ds = 1usize << rem_shift;
 
-        let modular_passes = self
-            .lf_global
-            .as_ref()
-            .map(|lfg| {
-                (0..num_passes)
-                    .rev()
-                    .find(|&p| !lfg.modular_global.hf_pass_is_empty(p))
-                    .map_or(0, |p| p + 1)
-            })
-            .unwrap_or(num_passes);
-
         if self.header.encoding == Encoding::VarDCT {
             let vardct_passes = if rem_ds >= 8 {
                 0
             } else {
                 self.header.passes.num_passes_for_downsampling(rem_ds)
             };
-            let vardct_passes = if self.header.num_extra_channels > 0 {
+            if self.header.num_extra_channels > 0 {
                 vardct_passes.max(num_passes)
             } else {
                 vardct_passes
-            };
-            vardct_passes.max(modular_passes)
+            }
         } else {
-            modular_passes
+            self.lf_global
+                .as_ref()
+                .map(|lfg| {
+                    (0..num_passes)
+                        .rev()
+                        .find(|&p| !lfg.modular_global.hf_pass_is_empty(p))
+                        .map_or(0, |p| p + 1)
+                })
+                .unwrap_or(num_passes)
         }
     }
 

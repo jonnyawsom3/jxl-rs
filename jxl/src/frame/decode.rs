@@ -44,6 +44,57 @@ use crate::util::sync::{Arc, Mutex};
 use crate::util::tracing_wrappers::*;
 use crate::util::{CeilLog2, SharedSnapshot, ShiftRightCeil, Xorshift128Plus, mirror};
 
+// Copies the LF samples corresponding to a full-resolution group without running
+// the 8x LF upsampling filter. The render pipeline can consume these buffers directly
+// when the requested output resolution is the same as (or lower than) this LF level.
+fn copy_lf_group_native(
+    group: usize,
+    pixels: &mut [Image<f32>; 3],
+    lf_image: &[Image<f32>; 3],
+    header: &FrameHeader,
+    lf_level: usize,
+) {
+    let group_dim = header.group_dim();
+    let lf_group_dim = group_dim >> (3 * lf_level);
+    let (width_groups, _) = header.size_groups();
+    let gx = group % width_groups;
+    let gy = group / width_groups;
+
+    for c in 0..3 {
+        let lf_img = &lf_image[c];
+        let out_img = &mut pixels[c];
+        let (out_width, out_height) = out_img.size();
+        let (lf_image_width, lf_image_height) = lf_img.size();
+        let hs = header.hshift(c);
+        let vs = header.vshift(c);
+
+        let lf_group_dim_x = lf_group_dim >> hs;
+        let lf_group_dim_y = lf_group_dim >> vs;
+        let lf_x0 = gx * lf_group_dim_x;
+        let lf_y0 = gy * lf_group_dim_y;
+        let lf_width = lf_image_width.shrc(hs);
+        let lf_height = lf_image_height.shrc(vs);
+        let lf_x1 = (lf_x0 + lf_group_dim_x).min(lf_width);
+        let lf_y1 = (lf_y0 + lf_group_dim_y).min(lf_height);
+        let num_blocks = (lf_x1 - lf_x0).min(out_width);
+        let num_rows = (lf_y1 - lf_y0).min(out_height);
+
+        // LF images store subsampled channels in group-sized tiles. Preserve the same
+        // storage mapping used by upsample_lf_group, but copy the samples verbatim.
+        let lfg_dim_x = group_dim >> hs;
+        let lfg_dim_y = group_dim >> vs;
+        let to_storage_x = |x: usize| (x / lfg_dim_x) * group_dim + (x % lfg_dim_x);
+        let to_storage_y = |y: usize| (y / lfg_dim_y) * group_dim + (y % lfg_dim_y);
+        let phys_x0 = to_storage_x(lf_x0);
+
+        for y in 0..num_rows {
+            let src_row = lf_img.row(to_storage_y(lf_y0 + y));
+            out_img.row_mut(y)[..num_blocks]
+                .copy_from_slice(&src_row[phys_x0..phys_x0 + num_blocks]);
+        }
+    }
+}
+
 fn upsample_lf_group(
     group: usize,
     pixels: &mut [Image<f32>; 3],
@@ -457,7 +508,7 @@ impl Frame {
                 Self::effective_upsampling_div(&self.header, &self.decoder_state);
             let rem_shift = Self::local_downsampling_shift(&self.header, &self.decoder_state)
                 .saturating_sub(effective_upsampling.ilog2() as usize);
-            let ds_shift = if Self::is_leaf_frame(&self.header) {
+            let ds_shift = if Self::can_skip_downsampling_data(&self.header) {
                 rem_shift.min(3)
             } else {
                 0
@@ -809,10 +860,31 @@ impl Frame {
 
         let lf_global = self.lf_global.as_ref().unwrap();
         let upsampling_shift = self.header.upsampling.ilog2() as usize;
+        let direct_lf_level = if self.header.frame_type == FrameType::RegularFrame
+            && Self::is_leaf_frame(&self.header)
+            && self.header.lf_level == 0
+            && self.header.has_lf_frame()
+            && self.header.upsampling == 1
+            && !self.header.has_crop()
+            && !self.header.needs_blending()
+            && !self.header.has_patches()
+            && !self.header.has_splines()
+            && !self.header.has_noise()
+            && self.max_needed_passes() == 0
+        {
+            let requested_lf_level = (self.decoder_state.output_downsampling_shift as usize / 3)
+                .min(self.decoder_state.lf_frames.len());
+            (1..=requested_lf_level)
+                .rev()
+                .find(|&level| self.decoder_state.lf_frames[level - 1].is_some())
+        } else {
+            None
+        };
+        let source_lf_shift = direct_lf_level.unwrap_or(0) * 3;
         let decoded_shifts: [_; 3] = std::array::from_fn(|c| {
             (
-                upsampling_shift + self.header.hshift(c),
-                upsampling_shift + self.header.vshift(c),
+                source_lf_shift + upsampling_shift + self.header.hshift(c),
+                source_lf_shift + upsampling_shift + self.header.vshift(c),
             )
         });
         let decoded_buffer = |c: usize| {
@@ -836,7 +908,9 @@ impl Frame {
         };
         let hf_meta = self.hf_meta.as_ref().unwrap();
 
-        let lf_image: &[Image<f32>; 3] = if self.header.has_lf_frame() {
+        let lf_image: &[Image<f32>; 3] = if let Some(level) = direct_lf_level {
+            self.decoder_state.lf_frames[level - 1].as_ref().unwrap()
+        } else if self.header.has_lf_frame() {
             self.decoder_state.lf_frames[self.header.lf_level as usize]
                 .as_ref()
                 .unwrap()
@@ -848,15 +922,29 @@ impl Frame {
         let use_lf_upsample = self.group_status.channel_status[group][0] == DataStatus::Zero
             || self.max_needed_passes() == 0;
         if use_lf_upsample && render_vardct {
-            info!("Upsampling LF for group {group}");
-            upsample_lf_group(
-                group,
-                pixels.as_mut().unwrap(),
-                lf_image,
-                &self.header,
-                &self.decoder_state.file_header.transform_data,
-                &mut vardct_buffers,
-            )?;
+            if let Some(level) = direct_lf_level {
+                info!(
+                    "Using native 1:{} LF samples for group {group}",
+                    1usize << (3 * level)
+                );
+                copy_lf_group_native(
+                    group,
+                    pixels.as_mut().unwrap(),
+                    lf_image,
+                    &self.header,
+                    level,
+                );
+            } else {
+                info!("Upsampling LF for group {group}");
+                upsample_lf_group(
+                    group,
+                    pixels.as_mut().unwrap(),
+                    lf_image,
+                    &self.header,
+                    &self.decoder_state.file_header.transform_data,
+                    &mut vardct_buffers,
+                )?;
+            }
         } else {
             info!("Decoding VarDCT group {group}");
             vardct_buffers.ensure_allocated()?;
