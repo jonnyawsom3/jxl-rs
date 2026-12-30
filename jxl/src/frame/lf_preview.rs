@@ -75,20 +75,22 @@ fn upsample_lf_patch(
                 src_full_size.1 + 10,
                 2,
             );
-            let mut output_channels = ChannelsMut::from_row_buffers(
-                std::slice::from_mut(&mut output_rows[c]),
-                off,
-                y * 8,
-                8,
-            );
-            upsample_stage.process_row_chunk(
-                (0, 0),
-                width,
-                &input_channels,
-                &mut output_channels,
-                None,
-                false,
-            );
+            {
+                let mut output_channels = ChannelsMut::from_row_buffers(
+                    std::slice::from_mut(&mut output_rows[c]),
+                    off,
+                    y * 8,
+                    8,
+                );
+                upsample_stage.process_row_chunk(
+                    (0, 0),
+                    width,
+                    &input_channels,
+                    &mut output_channels,
+                    None,
+                    false,
+                );
+            }
 
             for dy in 0..8 {
                 let row = output_rows[c].get_row::<f32>(y * 8 + dy);
