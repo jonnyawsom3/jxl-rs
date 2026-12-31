@@ -208,10 +208,14 @@ impl Frame {
             }
 
             let [x, y, b] = &mut output_rows;
+            // Keep the padded tail of each RowBuffer available to the SIMD stage.
+            // It processes ceil(len / vector_width) full vectors, so limiting these
+            // slices to `len` would silently skip the final partial vector (and can
+            // skip the entire row for narrow 1:64 output groups).
             let mut rows = [
-                &mut x.get_row_mut::<f32>(output_y)[off..off + len],
-                &mut y.get_row_mut::<f32>(output_y)[off..off + len],
-                &mut b.get_row_mut::<f32>(output_y)[off..off + len],
+                &mut x.get_row_mut::<f32>(output_y)[off..],
+                &mut y.get_row_mut::<f32>(output_y)[off..],
+                &mut b.get_row_mut::<f32>(output_y)[off..],
             ];
             xyb_stage.process_row_chunk((0, 0), len, &mut rows, None, false);
 
