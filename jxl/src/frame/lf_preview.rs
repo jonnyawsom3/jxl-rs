@@ -86,6 +86,7 @@ fn upsample_lf_patch(
                 None,
                 false,
             );
+            drop(output_channels);
             for dy in 0..8 {
                 let row = output_rows[c].get_row::<f32>(dy);
                 output[c]

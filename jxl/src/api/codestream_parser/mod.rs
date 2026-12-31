@@ -474,7 +474,7 @@ impl CodestreamParser {
                             && header.lf_level as usize == requested_lf_level
                         {
                             process_mode = ProcessMode::PreviewOutput;
-                        } else if header.lf_level as usize < requested_lf_level {
+                        } else if (header.lf_level as usize) < requested_lf_level {
                             // The matching LF frame already supplied the requested output.
                             // Do not decode finer LF/reference frames just to replace it with
                             // their own LFGlobal/LfGroups; their reference slots are not needed
