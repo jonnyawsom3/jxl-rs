@@ -257,6 +257,65 @@ impl Frame {
         }
 
         let mut buffers: Vec<Option<JxlOutputBuffer>> = Vec::new();
+        let needs_post_ds = self.needs_post_downsample();
+        let mut api_formats: Vec<(JxlDataFormat, JxlColorType, usize)> = Vec::new();
+        if let Some(df) = pixel_format.color_data_format {
+            api_formats.push((
+                df,
+                pixel_format.color_type,
+                pixel_format.color_type.samples_per_pixel(),
+            ));
+        }
+        for df in pixel_format.extra_channel_format.iter().flatten() {
+            api_formats.push((*df, JxlColorType::Grayscale, 1));
+        }
+
+        let output_orientation = if self.decoder_state.adjust_orientation {
+            self.decoder_state.file_header.image_metadata.orientation
+        } else {
+            Orientation::Identity
+        };
+        let image_size = (
+            self.decoder_state.file_header.size.xsize() as usize,
+            self.decoder_state.file_header.size.ysize() as usize,
+        );
+        let unoriented_crop_size = if let Some(crop) = self.decoder_state.crop {
+            crop.clip(image_size).size
+        } else {
+            image_size
+        };
+        let full_oriented_size = output_orientation.map_size(unoriented_crop_size);
+
+        let mut post_downsample_buffers = std::mem::take(&mut self.post_downsample_buffers);
+        if needs_post_ds && let Some(api_buffers) = api_buffers.as_ref() {
+            let ds = self.decoder_state.downsampling;
+            let expected_size = (
+                full_oriented_size.0.div_ceil(ds),
+                full_oriented_size.1.div_ceil(ds),
+            );
+            for (b, &(df, ct, chans)) in api_buffers.iter().zip(api_formats.iter()) {
+                let expected_w = expected_size.0 * chans * df.bytes_per_sample();
+                if b.byte_size() != (expected_w, expected_size.1) {
+                    self.post_downsample_buffers = post_downsample_buffers;
+                    return Err(Error::InvalidOutputBufferSize(
+                        b.byte_size().0,
+                        b.byte_size().1,
+                        expected_size.0,
+                        expected_size.1,
+                        ct,
+                        df,
+                    ));
+                }
+            }
+            if post_downsample_buffers.is_empty() {
+                for &(df, _, chans) in &api_formats {
+                    post_downsample_buffers.push(OwnedRawImage::new((
+                        full_oriented_size.0 * chans * df.bytes_per_sample(),
+                        full_oriented_size.1,
+                    ))?);
+                }
+            }
+        }
 
         macro_rules! buffers_from_api {
             ($get_next: expr) => {
@@ -272,7 +331,17 @@ impl Frame {
             };
         }
 
-        if let Some(api_buffers) = api_buffers {
+        if needs_post_ds && api_buffers.is_some() {
+            let mut post_iter = post_downsample_buffers.iter_mut();
+            buffers_from_api!({
+                let img = post_iter.next().unwrap();
+                let rect = Rect {
+                    origin: (0, 0),
+                    size: img.byte_size(),
+                };
+                Some(JxlOutputBuffer::from_image_rect_mut(img.get_rect_mut(rect)))
+            });
+        } else if let Some(api_buffers) = api_buffers {
             let mut api_buffers_iter = api_buffers.iter_mut();
             buffers_from_api!(Some(JxlOutputBuffer::reborrow(
                 api_buffers_iter.next().unwrap(),
@@ -318,7 +387,6 @@ impl Frame {
 
         let should_render_non_final = self.allow_rendering_before_last_pass() && do_flush;
 
-        let max_passes = self.max_needed_passes();
         let modular_global = &mut self.lf_global.as_mut().unwrap().modular_global;
         modular_global.set_pipeline_used_channels(pipeline_mut!(self, p, p.used_channel_mask()));
 
@@ -350,7 +418,7 @@ impl Frame {
                                     self.group_status.progressive_status.max(Some(s));
                             }
                         } else if self.header.frame_type == FrameType::LFFrame
-                            && self.header.lf_level > 0
+                            && self.header.lf_level == 1
                             && *pass + 1 == self.header.passes.num_passes as usize
                         {
                             self.group_status.progressive_status =
@@ -358,12 +426,6 @@ impl Frame {
                         }
                     }
                 }
-            }
-            // A pass beyond the requested downsampling level is not merely complete: none of
-            // its channels were decoded. Mark them as known-zero so squeeze transforms can
-            // select the matching average level instead of waiting for missing residual data.
-            for pass in max_passes..self.header.passes.num_passes as usize {
-                modular_global.mark_skipped_final(2 + pass, *group);
             }
         }
 
@@ -397,59 +459,16 @@ impl Frame {
         }
 
         let has_decoded_data = match self.header.encoding {
-            Encoding::VarDCT => self.lf_finalized || self.header.has_lf_frame() || max_passes == 0,
+            Encoding::VarDCT => self.lf_finalized || self.header.has_lf_frame(),
             Encoding::Modular => modular_global.has_decoded_data(),
         };
 
-        let has_cross_group_deps = modular_global.has_cross_group_deps();
-        for group in 0..self.header.num_groups() {
-            if !Self::needed_hf_group_with(
-                &self.header,
-                &self.decoder_state,
-                has_cross_group_deps,
-                group,
-            ) {
-                let already_final = self.group_status.channel_status[group]
-                    .iter()
-                    .all(|&status| status == DataStatus::Final);
-                if !already_final {
-                    for channel in 0..self.group_status.channel_status[group].len() {
-                        self.group_status.update_status(group, channel, DataStatus::Final);
-                    }
-                    for pass in 0..max_passes {
-                        self.group_status.remaining_groups_per_pass[pass] = self.group_status
-                            .remaining_groups_per_pass[pass]
-                            .saturating_sub(1);
-                        if self.group_status.remaining_groups_per_pass[pass] == 0
-                            && !do_flush
-                            && self.header.is_visible()
-                            && let Some(status) = self.header.passes.pass_status(pass)
-                        {
-                            self.group_status.progressive_status =
-                                self.group_status.progressive_status.max(Some(status));
-                        }
-                    }
-                    for pass in 0..self.header.passes.num_passes as usize {
-                        modular_global.mark_skipped_final(2 + pass, group);
-                    }
-                    pipeline_mut!(self, p, p.mark_group_skipped(group));
-                }
-            }
-        }
-
-        // If section0 data is dirty, re-render only groups intersecting the crop and its halo.
+        // If section0 data is dirty, re-render everything.
         if !self.section0_render_up_to_date && has_decoded_data {
             self.section0_render_up_to_date = true;
-            for group in 0..self.header.num_groups() {
-                if Self::needed_hf_group_with(
-                    &self.header,
-                    &self.decoder_state,
-                    has_cross_group_deps,
-                    group,
-                ) {
-                    self.group_status.need_vardct_flush.insert(group);
-                    self.group_status.need_modular_flush.insert(group);
-                }
+            for g in 0..self.header.num_groups() {
+                self.group_status.need_vardct_flush.insert(g);
+                self.group_status.need_modular_flush.insert(g);
             }
         }
 
@@ -635,13 +654,27 @@ impl Frame {
             .validate_state_after_transforms();
 
         let regions = buffer_splitter.into_changed_regions();
-        let rendered = !regions.is_empty()
-            && (self.header.frame_type == FrameType::RegularFrame || self.is_selected_lf_output());
+        let rendered = !regions.is_empty() && self.header.frame_type == FrameType::RegularFrame;
 
         self.reference_frame_data = reference_frame_data;
         self.lf_frame_data = lf_frame_data;
 
-        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0 {
+        if needs_post_ds
+            && rendered
+            && let Some(api_buffers) = api_buffers.as_mut()
+        {
+            let ds = self.decoder_state.downsampling;
+            for ((src, dst), &(df, _, chans)) in post_downsample_buffers
+                .iter()
+                .zip(api_buffers.iter_mut())
+                .zip(api_formats.iter())
+            {
+                downsample_raw_to_output_buffer(src, dst, full_oriented_size, ds, chans, df);
+            }
+        }
+        self.post_downsample_buffers = post_downsample_buffers;
+
+        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level == 1 {
             let (gsx, gsy) = self.header.size_groups();
             let group_dim = self.header.group_dim();
             for r in &regions {
@@ -671,10 +704,6 @@ impl Frame {
                 && let Some(buffers) = api_buffers
                 && has_decoded_data
             {
-                if self.is_selected_lf_output() {
-                    self.decoder_state.lf_frame_was_rendered = true;
-                    return Ok(rendered);
-                }
                 return self.maybe_preview_lf_frame(
                     pixel_format,
                     buffers,
@@ -707,54 +736,23 @@ impl Frame {
         buffer_recycler: Arc<crate::image::BufferRecycler>,
     ) -> Result<Box<T>> {
         let upsampling_shift = frame_header.upsampling.ilog2();
-        let selected_lf_output = decoder_state.output_downsampling_shift > 0
-            && frame_header.frame_type == FrameType::LFFrame
-            && frame_header.lf_level as usize
-                == decoder_state.output_downsampling_shift as usize / 3;
-        let requested_output_shift = if selected_lf_output {
-            decoder_state.output_downsampling_shift - 3 * frame_header.lf_level
-        } else {
-            decoder_state.output_downsampling_shift
-        };
-        // A selected LF frame is already the requested reference resolution (or
-        // is reduced by a directly selected Modular average channel). It is not
-        // saved as a full-resolution LF reference because finer frames are skipped.
-        let needs_full_resolution_save =
-            frame_header.needs_full_resolution_save() && !selected_lf_output;
-        let needs_full_resolution_blending = !selected_lf_output
-            && frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
+        let needs_full_resolution_save = frame_header.needs_full_resolution_save();
+        let needs_full_resolution_blending =
+            frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
 
-        // LF frames normally need to be saved at their native resolution. The
-        // selected LF output is different: use its requested local resolution
-        // directly, without unsqueezing and downsampling it again.
-        let feature_rendering_shift = if selected_lf_output {
-            requested_output_shift.max(upsampling_shift)
-        } else {
-            frame_header.feature_rendering_shift(
-                upsampling_shift,
-                decoder_state.output_downsampling_shift,
-                decoder_state.extra_channel_info(),
-            )
-        };
+        // Holds how many downsampling levels are applied when the frame features are rendered.
+        let feature_rendering_shift = frame_header.feature_rendering_shift(
+            upsampling_shift,
+            decoder_state.output_downsampling_shift,
+            decoder_state.extra_channel_info(),
+        );
         let can_render_features = feature_rendering_shift == upsampling_shift;
 
-        // Skip restoration filters when rendering an exact native LF level: no HF
-        // coefficients are decoded for that output.
-        let skip_filters = decoder_state.output_downsampling_shift > 0
-            && frame_header.frame_type == FrameType::LFFrame
-            && frame_header.lf_level as usize
-                == decoder_state.output_downsampling_shift as usize / 3
-            && decoder_state.output_downsampling_shift as usize
-                == 3 * frame_header.lf_level as usize;
-
         // Skip output downsampling if the frame is saved before blending, and it is not visible.
-        let output_shift = if needs_full_resolution_save
-            && !frame_header.is_visible()
-            && !selected_lf_output
-        {
+        let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
             0
         } else {
-            requested_output_shift
+            decoder_state.output_downsampling_shift
         };
         let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
             0
@@ -820,7 +818,8 @@ impl Frame {
             frame_header.log_group_dim(),
             buffer_recycler,
         )
-        .with_channel_output_downsamples(channel_output_downsamples);
+        .with_channel_output_downsamples(channel_output_downsamples)
+        .with_crop_origin(decoder_state.crop.map_or((0, 0), |crop| crop.origin));
 
         if frame_header.encoding == Encoding::Modular
             && decoder_state.file_header.image_metadata.xyb_encoded
@@ -873,7 +872,7 @@ impl Frame {
         }
 
         let filters = &frame_header.restoration_filter;
-        if filters.gab && can_render_features && !skip_filters {
+        if filters.gab && can_render_features {
             pipeline = pipeline.add_inout_stage(GaborishStage::new(
                 [
                     filters.gab_x_weight1,
@@ -889,7 +888,7 @@ impl Frame {
         }
 
         let rf = &frame_header.restoration_filter;
-        if rf.epf_iters >= 3 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 3 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf0Stage::new(
                 rf.epf_pass0_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -897,7 +896,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 1 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 1 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf1Stage::new(
                 1.0,
                 rf.epf_border_sad_mul,
@@ -905,7 +904,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 2 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 2 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf2Stage::new(
                 rf.epf_pass2_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -988,7 +987,7 @@ impl Frame {
 
         assert!(frame_header.lf_level == 0 || !frame_header.can_be_referenced);
 
-        if frame_header.lf_level != 0 && !selected_lf_output {
+        if frame_header.lf_level != 0 {
             for i in 0..3 {
                 pipeline = pipeline.add_save_stage(
                     &[i],
@@ -1001,7 +1000,8 @@ impl Frame {
                 );
             }
 
-            // Non-selected LF frames are only decoded to populate the reference LF slots.
+            // The frame is invisible and cannot be referenced, so the following stages cannot have
+            // any side effect; stop pipeline build.
             return pipeline.build();
         }
         if frame_header.can_be_referenced && frame_header.save_before_ct {
@@ -1094,7 +1094,7 @@ impl Frame {
             }
         }
 
-        if !frame_header.is_visible() && !selected_lf_output {
+        if !frame_header.is_visible() {
             return pipeline.build();
         }
 
@@ -1318,5 +1318,120 @@ impl Frame {
         self.render_pipeline = Some(render_pipeline);
         self.section0_render_up_to_date = false;
         Ok(())
+    }
+}
+
+fn downsample_raw_to_output_buffer(
+    src: &OwnedRawImage,
+    dst: &mut JxlOutputBuffer<'_>,
+    src_size: (usize, usize),
+    ds: usize,
+    chans: usize,
+    df: JxlDataFormat,
+) {
+    use crate::image::f16;
+    use byteorder::{BigEndian, ByteOrder, LittleEndian};
+
+    let (src_w, src_h) = src_size;
+    let dst_w = src_w.div_ceil(ds);
+    let dst_h = src_h.div_ceil(ds);
+    let bps = df.bytes_per_sample();
+    let pixel_bytes = chans * bps;
+
+    let read_sample = |bytes: &[u8]| -> f32 {
+        match df {
+            JxlDataFormat::U8 { .. } => bytes[0] as f32,
+            JxlDataFormat::U16 {
+                endianness: Endianness::LittleEndian,
+                ..
+            } => LittleEndian::read_u16(bytes) as f32,
+            JxlDataFormat::U16 {
+                endianness: Endianness::BigEndian,
+                ..
+            } => BigEndian::read_u16(bytes) as f32,
+            JxlDataFormat::F16 {
+                endianness: Endianness::LittleEndian,
+                ..
+            } => f16::from_bits(LittleEndian::read_u16(bytes)).to_f32(),
+            JxlDataFormat::F16 {
+                endianness: Endianness::BigEndian,
+                ..
+            } => f16::from_bits(BigEndian::read_u16(bytes)).to_f32(),
+            JxlDataFormat::F32 {
+                endianness: Endianness::LittleEndian,
+                ..
+            } => LittleEndian::read_f32(bytes),
+            JxlDataFormat::F32 {
+                endianness: Endianness::BigEndian,
+                ..
+            } => BigEndian::read_f32(bytes),
+        }
+    };
+
+    let write_sample = |bytes: &mut [u8], val: f32| match df {
+        JxlDataFormat::U8 { .. } => {
+            bytes[0] = val.round().clamp(0.0, u8::MAX as f32) as u8;
+        }
+        JxlDataFormat::U16 {
+            endianness: Endianness::LittleEndian,
+            ..
+        } => {
+            LittleEndian::write_u16(bytes, val.round().clamp(0.0, u16::MAX as f32) as u16);
+        }
+        JxlDataFormat::U16 {
+            endianness: Endianness::BigEndian,
+            ..
+        } => {
+            BigEndian::write_u16(bytes, val.round().clamp(0.0, u16::MAX as f32) as u16);
+        }
+        JxlDataFormat::F16 {
+            endianness: Endianness::LittleEndian,
+            ..
+        } => {
+            LittleEndian::write_u16(bytes, f16::from_f32(val).to_bits());
+        }
+        JxlDataFormat::F16 {
+            endianness: Endianness::BigEndian,
+            ..
+        } => {
+            BigEndian::write_u16(bytes, f16::from_f32(val).to_bits());
+        }
+        JxlDataFormat::F32 {
+            endianness: Endianness::LittleEndian,
+            ..
+        } => {
+            LittleEndian::write_f32(bytes, val);
+        }
+        JxlDataFormat::F32 {
+            endianness: Endianness::BigEndian,
+            ..
+        } => {
+            BigEndian::write_f32(bytes, val);
+        }
+    };
+
+    let mut row_buf = vec![0u8; dst_w * pixel_bytes];
+    for oy in 0..dst_h {
+        let sy0 = oy * ds;
+        let sy1 = (sy0 + ds).min(src_h);
+        for ox in 0..dst_w {
+            let sx0 = ox * ds;
+            let sx1 = (sx0 + ds).min(src_w);
+            let count = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+            let inv_count = 1.0 / count;
+            for c in 0..chans {
+                let mut sum = 0.0f32;
+                for sy in sy0..sy1 {
+                    let src_row = src.row(sy);
+                    for sx in sx0..sx1 {
+                        let offset = sx * pixel_bytes + c * bps;
+                        sum += read_sample(&src_row[offset..offset + bps]);
+                    }
+                }
+                let dst_offset = ox * pixel_bytes + c * bps;
+                write_sample(&mut row_buf[dst_offset..dst_offset + bps], sum * inv_count);
+            }
+        }
+        dst.row_mut(oy)[..row_buf.len()].copy_from_slice(&row_buf);
     }
 }

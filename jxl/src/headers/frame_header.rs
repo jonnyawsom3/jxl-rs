@@ -104,15 +104,6 @@ impl Passes {
         unreachable!()
     }
 
-    pub fn downsampling_bracket(&self, pass: usize) -> (usize, usize) {
-        let (min_shift, max_shift, is_end, _) = self.bracket(pass);
-        if is_end && min_shift < max_shift {
-            (min_shift as usize, (max_shift - 1) as usize)
-        } else {
-            (1, 0)
-        }
-    }
-
     pub fn num_passes_for_downsampling(&self, target_ds: usize) -> usize {
         if target_ds <= 1 {
             return self.num_passes as usize;
@@ -124,6 +115,15 @@ impl Passes {
             .map(|(_, &last_pass)| (last_pass as usize + 1).min(self.num_passes as usize))
             .min()
             .unwrap_or(self.num_passes as usize)
+    }
+
+    pub fn downsampling_bracket(&self, pass: usize) -> (usize, usize) {
+        let (min_shift, max_shift, is_end, _) = self.bracket(pass);
+        if is_end && min_shift < max_shift {
+            (min_shift as usize, (max_shift - 1) as usize)
+        } else {
+            (1, 0)
+        }
     }
 
     /// Returns the progressive status reached when HF pass `pass` (in `0..num_passes`)
@@ -141,7 +141,6 @@ impl Passes {
             _ => None,
         }
     }
-
 }
 
 #[derive(UnconditionalCoder, Copy, Clone, PartialEq, Debug, FromPrimitive)]
@@ -392,7 +391,7 @@ pub struct FrameHeader {
 
     #[default(false)]
     #[condition(frame_type != FrameType::LFFrame)]
-    have_crop: bool,
+    pub have_crop: bool,
 
     #[coder(u2S(Bits(8), Bits(11) + 256, Bits(14) + 2304, Bits(30) + 18688))]
     #[default(0)]
@@ -512,10 +511,6 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    pub fn has_crop(&self) -> bool {
-        self.have_crop
-    }
-
     pub fn log_group_dim(&self) -> usize {
         (GROUP_DIM.ilog2() - 1 + self.group_size_shift) as usize
     }

@@ -107,6 +107,7 @@ pub struct RenderPipelineShared<Buffer> {
     /// Downsampling level of the final output channels.
     pub channel_output_downsamples: Vec<u8>,
     pub input_size: (usize, usize),
+    pub crop_origin: (usize, usize),
     pub log_group_size: usize,
     pub group_count: (usize, usize),
     pub group_chan_complete: Vec<Vec<AtomicBool>>,

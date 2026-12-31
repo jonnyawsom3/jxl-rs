@@ -71,6 +71,25 @@ fn foreach_ready_rect(
     Ok(())
 }
 
+fn align_down(p: usize, scale: usize, crop_origin: usize) -> usize {
+    if scale <= 1 || p <= crop_origin {
+        p
+    } else {
+        let rel = p - crop_origin;
+        crop_origin + (rel / scale) * scale
+    }
+}
+
+fn align_up(p: usize, scale: usize, crop_origin: usize) -> usize {
+    if scale <= 1 || p <= crop_origin {
+        p
+    } else {
+        let rel = p - crop_origin;
+        crop_origin + rel.div_ceil(scale) * scale
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn boundary_points(
     origin: usize,
     end: usize,
@@ -79,27 +98,23 @@ fn boundary_points(
     border: usize,
     input_size: usize,
     alignment_shift: usize,
+    crop_origin: usize,
 ) -> [usize; 4] {
     let alignment = 1usize << alignment_shift;
-    debug_assert!(border.is_multiple_of(alignment));
-    debug_assert!(origin.is_multiple_of(alignment));
 
+    // Align every boundary, not only the interior split. Otherwise adjacent LF/HF groups
+    // can feed different downsampling blocks to the pipeline and create visible seams.
     let p0 = if is_first {
         origin
     } else {
-        origin.saturating_sub(border)
+        align_down(origin.saturating_sub(border), alignment, crop_origin)
     };
-    let p1 = (origin + border).min(end);
-    // `end` might not be aligned.
-    let p2 = end
-        .saturating_sub(border)
-        .next_multiple_of(alignment)
-        .min(end)
-        .max(p1);
+    let p1 = align_up(origin + border, alignment, crop_origin).min(end);
+    let p2 = align_down(end.saturating_sub(border), alignment, crop_origin).max(p1);
     let p3 = if is_last {
         end
     } else {
-        (end + border).min(input_size)
+        align_up(end + border, alignment, crop_origin).min(input_size)
     };
     [p0, p1, p2, p3]
 }
@@ -112,6 +127,7 @@ fn ready_image_area(
     input_size: (usize, usize),
     border_size: (usize, usize),
     downsample_align: (usize, usize),
+    crop_origin: (usize, usize),
     xrange: Range<u8>,
     yrange: Range<u8>,
 ) -> Option<Rect> {
@@ -124,6 +140,7 @@ fn ready_image_area(
         border_size.0,
         input_size.0,
         downsample_align.0,
+        crop_origin.0,
     );
     let ys = boundary_points(
         group_rect.origin.1,
@@ -133,6 +150,7 @@ fn ready_image_area(
         border_size.1,
         input_size.1,
         downsample_align.1,
+        crop_origin.1,
     );
 
     let x0 = xs[xrange.start as usize];
@@ -256,6 +274,7 @@ impl LowMemoryRenderPipeline {
                 self.shared.input_size,
                 self.border_size,
                 self.downsample_align,
+                self.shared.crop_origin,
                 xrange,
                 yrange,
             ) else {
@@ -335,6 +354,21 @@ mod tests {
     }
 
     #[test]
+    fn test_boundary_points_align_downsampled_group_borders() {
+        assert_eq!(
+            boundary_points(256, 512, false, false, 18, 768, 2, 0),
+            [236, 276, 492, 532],
+        );
+    }
+
+    #[test]
+    fn test_boundary_points_align_relative_to_crop_origin() {
+        let points = boundary_points(256, 512, false, false, 18, 768, 2, 3);
+        assert_eq!(points, [235, 275, 491, 531]);
+        assert!(points.iter().all(|&p| p <= 3 || (p - 3).is_multiple_of(4)));
+    }
+
+    #[test]
     fn test_ready_image_area_clips_tiny_edge_group() {
         let area = ready_image_area(
             Rect {
@@ -345,6 +379,7 @@ mod tests {
             (2, 2),
             (520, 520),
             (18, 18),
+            (0, 0),
             (0, 0),
             0..1,
             0..1,
@@ -371,6 +406,7 @@ mod tests {
             (3, 2),
             (513, 321),
             (3, 3),
+            (0, 0),
             (0, 0),
             1..3,
             0..2,

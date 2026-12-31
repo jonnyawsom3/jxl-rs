@@ -16,7 +16,9 @@ use crate::frame::block_context_map::BlockContextMap;
 use crate::frame::modular::buffers::{ModularBuffer, ModularChannel};
 use crate::frame::modular::decode::TreeScratch;
 use crate::frame::modular::transforms::smooth_squeeze::SmoothUpsampleScratch;
-use crate::frame::modular::transforms::step::{TransformDependency, TransformStepChunk};
+use crate::frame::modular::transforms::step::{
+    TransformDependency, TransformStep, TransformStepChunk,
+};
 use crate::frame::quantizer::{self, LfQuantFactors, QuantizerParams};
 use crate::frame::{ColorCorrelationParams, DataStatus, HfMetaViews};
 use crate::headers::bit_depth::BitDepth;
@@ -261,7 +263,6 @@ pub struct FullModularImage {
     section_read_counts: Vec<usize>,
     has_skipped_hf_channels: bool,
     has_cross_group_deps: bool,
-    squeeze_downsampling_shift: usize,
     can_do_partial_render: bool,
     can_do_early_partial_render: bool,
     needed_section0_channels_for_early_render: usize,
@@ -271,7 +272,6 @@ pub struct FullModularImage {
     pending_transforms: BTreeSet<usize>,
     rerendered_buffers: HashSet<(usize, usize)>,
     delayed_ready_sections: Mutex<BTreeSet<(usize, usize)>>,
-    finalized_sections: HashSet<(usize, usize)>,
     // Whether each channel is used or not by the render pipeline.
     pipeline_used_channels: Vec<bool>,
     // Stack of transforms that are ready to process
@@ -379,15 +379,13 @@ impl FullModularImage {
         }
 
         if channels.is_empty() {
-            let num_sections = 2 + frame_header.passes.num_passes as usize;
             return Ok(Self {
                 buffer_info: vec![],
                 transform_steps: vec![],
-                section_buffer_indices: vec![vec![]; num_sections],
-                section_read_counts: vec![0; num_sections],
+                section_buffer_indices: vec![vec![]; 2 + frame_header.passes.num_passes as usize],
+                section_read_counts: vec![0; 2 + frame_header.passes.num_passes as usize],
                 has_skipped_hf_channels: false,
                 has_cross_group_deps: false,
-                squeeze_downsampling_shift: ds_shift,
                 can_do_partial_render: true,
                 can_do_early_partial_render: false,
                 needed_section0_channels_for_early_render: 0,
@@ -399,7 +397,6 @@ impl FullModularImage {
                 pending_transforms: BTreeSet::new(),
                 rerendered_buffers: HashSet::new(),
                 delayed_ready_sections: Mutex::new(BTreeSet::new()),
-                finalized_sections: HashSet::new(),
                 recycler,
                 storage,
                 level5_limits,
@@ -517,25 +514,42 @@ impl FullModularImage {
             }
         }
 
-        let squeeze_downsampling_shift = if frame_header.encoding
-            == crate::headers::frame_header::Encoding::Modular
-        {
-            ds_shift
-        } else {
-            0
-        };
-        let (
-            transform_steps,
-            mut section_read_counts,
-            has_small_group_tiles,
-            has_cross_group_deps,
-        ) = transforms::meta_apply::make_grids(
+        let transform_steps_graph = transform_steps.clone();
+        let mut avg_consumer = vec![None; buffer_info.len()];
+        let mut input_consumer_count = vec![0usize; buffer_info.len()];
+        let mut unsafe_consumer = vec![false; buffer_info.len()];
+        for (step_idx, step) in transform_steps.iter().enumerate() {
+            match step {
+                TransformStep::HSqueeze { buf_in, .. }
+                | TransformStep::VSqueeze { buf_in, .. } => {
+                    input_consumer_count[buf_in[0]] += 1;
+                    input_consumer_count[buf_in[1]] += 1;
+                    if avg_consumer[buf_in[0]].replace(step_idx).is_some() {
+                        unsafe_consumer[buf_in[0]] = true;
+                    }
+                }
+                TransformStep::Rct { buf_in, buf_out, .. } => {
+                    for &buf in buf_in.iter().chain(buf_out.iter()) {
+                        unsafe_consumer[buf] = true;
+                    }
+                }
+                TransformStep::Palette { buf_in, buf_pal, buf_out, .. } => {
+                    unsafe_consumer[*buf_in] = true;
+                    unsafe_consumer[*buf_pal] = true;
+                    for &buf in buf_out {
+                        unsafe_consumer[buf] = true;
+                    }
+                }
+                TransformStep::Output { .. } => {}
+            }
+        }
+
+        let transform_steps = transforms::meta_apply::make_grids(
             frame_header,
             transform_steps,
             &section_buffer_indices,
             &mut buffer_info,
             modular_color_channels,
-            squeeze_downsampling_shift,
         )?;
 
         #[cfg(feature = "tracing")]
@@ -575,53 +589,152 @@ impl FullModularImage {
             .filter(|b| b.coded_channel_id >= 0 && b.info.is_meta())
             .count();
 
-        let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
-        let mut has_skipped_hf_channels = section_read_counts
-            .iter()
-            .zip(&section_buffer_indices)
-            .skip(1)
-            .any(|(&read, indices)| read < indices.len());
+        let has_small_group_tiles = buffer_info.iter().any(|bi| {
+            bi.grid_kind != ModularGridKind::None && {
+                let shift = bi.info.shift.unwrap_or((0, 0));
+                let (gw, gh) = bi.grid_kind.grid_dim(frame_header, shift);
+                gw <= 1 || gh <= 1
+            }
+        });
 
-        // VarDCT squeeze residuals can be omitted at coarse output scales. Modular frames
-        // select their exact average buffers in make_grids(), which also prunes the unused
-        // squeeze transforms and computes the required coded-channel prefix.
-        if can_do_partial_render
-            && frame_header.encoding == crate::headers::frame_header::Encoding::VarDCT
-            && ds_shift >= 3
-        {
+        let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
+        let has_cross_group_deps = transform_steps.iter().any(|ts| match &ts.step {
+            transforms::step::TransformStep::Output { .. } => false,
+            transforms::step::TransformStep::Rct { buf_in, buf_out, .. } => {
+                !matches!(
+                    buffer_info[buf_in[0]].grid_kind,
+                    ModularGridKind::Hf | ModularGridKind::None
+                ) || !matches!(
+                    buffer_info[buf_out[0]].grid_kind,
+                    ModularGridKind::Hf | ModularGridKind::None
+                )
+            }
+            // Squeeze transforms only depend on their own grid and its immediate 3x3
+            // neighborhood. The crop-group selection halo already includes that neighborhood.
+            transforms::step::TransformStep::HSqueeze { .. }
+            | transforms::step::TransformStep::VSqueeze { .. } => false,
+            // Palette predictors can depend on an entire row; keep crop pruning disabled.
+            transforms::step::TransformStep::Palette { .. } => true,
+        });
+
+        let mut section_read_counts: Vec<usize> =
+            section_buffer_indices.iter().map(Vec::len).collect();
+        let mut has_skipped_hf_channels = false;
+        if can_do_partial_render && ds_shift > 0 {
             let mut skippable_residual = vec![false; buffer_info.len()];
-            for chunk in &transform_steps {
-                let (residual, output) = match &chunk.step {
-                    transforms::step::TransformStep::HSqueeze { buf_in, buf_out, .. }
-                    | transforms::step::TransformStep::VSqueeze { buf_in, buf_out, .. } => {
-                        (buf_in[1], *buf_out)
-                    }
+            // Resolve each average chain only once. Squeeze-heavy lossless images can
+            // contain many steps per channel, so caching avoids repeatedly walking
+            // the same chain for every residual.
+            let mut output_channel_cache: Vec<Option<Option<usize>>> =
+                vec![None; buffer_info.len()];
+            for step in &transform_steps_graph {
+                let (buf_in, buf_out, horizontal) = match step {
+                    TransformStep::HSqueeze { buf_in, buf_out, .. } => (*buf_in, *buf_out, true),
+                    TransformStep::VSqueeze { buf_in, buf_out, .. } => (*buf_in, *buf_out, false),
                     _ => continue,
                 };
-                let residual_info = &buffer_info[residual];
-                let channel_shift = residual_info.info.shift.unwrap_or((0, 0));
-                let output_shift = buffer_info[output].info.shift.unwrap_or((0, 0));
+
+                // Follow the average branch back to its final output channel. This is done
+                // independently for every squeeze step, so XYB/RGB(A) channels with different
+                // original subsampling shifts cannot share the wrong stopping level.
+                let output_channel = if let Some(cached) = output_channel_cache[buf_out] {
+                    cached
+                } else {
+                    let mut output_buf = buf_out;
+                    let mut visited = 0usize;
+                    let mut chain = Vec::new();
+                    let resolved = loop {
+                        if unsafe_consumer[output_buf] || visited >= avg_consumer.len() {
+                            break None;
+                        }
+                        if let Some(cached) = output_channel_cache[output_buf] {
+                            break cached;
+                        }
+                        let Some(next_step) = avg_consumer[output_buf] else {
+                            break buffer_info[output_buf].info.output_channel_idx;
+                        };
+                        chain.push(output_buf);
+                        visited += 1;
+                        output_buf = match &transform_steps_graph[next_step] {
+                            TransformStep::HSqueeze { buf_out, .. }
+                            | TransformStep::VSqueeze { buf_out, .. } => *buf_out,
+                            _ => unreachable!(),
+                        };
+                    };
+                    output_channel_cache[output_buf] = Some(resolved);
+                    for buffer in chain {
+                        output_channel_cache[buffer] = Some(resolved);
+                    }
+                    resolved
+                };
+
+                let Some(channel) = output_channel else {
+                    continue;
+                };
+                let Some((channel_shift_x, channel_shift_y)) = channels
+                    .get(channel)
+                    .and_then(|(_, info)| info.shift)
+                else {
+                    continue;
+                };
+                let average = buf_in[0];
+                let residual = buf_in[1];
+                let Some(average_shift) = buffer_info[average].info.shift else {
+                    continue;
+                };
+                let Some(residual_shift) = buffer_info[residual].info.shift else {
+                    continue;
+                };
+                let Some(parent_shift) = buffer_info[buf_out].info.shift else {
+                    continue;
+                };
+
+                // The average and residual must describe the same resolution. Also verify
+                // that this step actually advances the channel by one level in its axis.
+                let expected_average_shift = if horizontal {
+                    (parent_shift.0 + 1, parent_shift.1)
+                } else {
+                    (parent_shift.0, parent_shift.1 + 1)
+                };
+                if average_shift != residual_shift || average_shift != expected_average_shift {
+                    continue;
+                }
+
                 let target_shift = (
-                    output_shift.0.saturating_add(ds_shift),
-                    output_shift.1.saturating_add(ds_shift),
+                    channel_shift_x.saturating_add(ds_shift),
+                    channel_shift_y.saturating_add(ds_shift),
                 );
-                if residual_info.coded_channel_id >= 0
-                    && !buffer_info[output].info.followed_by_palette
-                    && channel_shift.0 <= target_shift.0
-                    && channel_shift.1 <= target_shift.1
+                // Only skip a residual when this is its sole consumer. A residual
+                // may itself be fed into a later squeeze (for example, a horizontal
+                // pass followed by a vertical pass); dropping it here would then
+                // deprive that later channel of its average input.
+                let reached_target = if horizontal {
+                    average_shift.0 == target_shift.0 && average_shift.1 <= target_shift.1
+                } else {
+                    average_shift.1 == target_shift.1 && average_shift.0 <= target_shift.0
+                };
+                let output_is_fine_enough =
+                    parent_shift.0 <= target_shift.0 && parent_shift.1 <= target_shift.1;
+                if buffer_info[residual].coded_channel_id >= 0
+                    && input_consumer_count[residual] == 1
+                    && !buffer_info[buf_out].info.followed_by_palette
+                    && !buffer_info[average].info.followed_by_palette
+                    && !buffer_info[residual].info.followed_by_palette
+                    && reached_target
+                    && output_is_fine_enough
                 {
                     skippable_residual[residual] = true;
                 }
             }
 
-            for section in 1..section_buffer_indices.len() {
+            for section in 2..section_buffer_indices.len() {
                 let indices = &section_buffer_indices[section];
                 let mut keep_len = indices.len();
                 while keep_len > 0 && skippable_residual[indices[keep_len - 1]] {
                     keep_len -= 1;
                 }
                 if keep_len < indices.len() {
-                    section_read_counts[section] = section_read_counts[section].min(keep_len);
+                    section_read_counts[section] = keep_len;
                     has_skipped_hf_channels = true;
                 }
             }
@@ -634,7 +747,6 @@ impl FullModularImage {
             section_read_counts,
             has_skipped_hf_channels,
             has_cross_group_deps,
-            squeeze_downsampling_shift: ds_shift,
             can_do_partial_render,
             can_do_early_partial_render: can_do_partial_render && has_squeeze_transform,
             needed_section0_channels_for_early_render: num_channels + num_meta_channels,
@@ -646,7 +758,6 @@ impl FullModularImage {
             pending_transforms: BTreeSet::new(),
             rerendered_buffers: HashSet::new(),
             delayed_ready_sections: Mutex::new(BTreeSet::new()),
-            finalized_sections: HashSet::new(),
             recycler,
             storage,
             level5_limits,
@@ -738,9 +849,9 @@ impl FullModularImage {
         ret
     )]
     pub fn read_stream(
-        &self,
-        stream: ModularStreamId,
+        &mut self,
         frame_header: &FrameHeader,
+        stream: ModularStreamId,
         global_tree: &Option<Tree>,
         br: &mut BitReader,
         pass_to_pipeline: Option<
@@ -754,48 +865,39 @@ impl FullModularImage {
         let (section_id, grid) = match stream {
             ModularStreamId::ModularLF(group) => (1, group),
             ModularStreamId::ModularHF { pass, group } => (2 + pass, group),
-            _ => {
-                unreachable!(
-                    "read_stream should only be used for streams that are part of the main Modular image"
-                );
-            }
+            _ => unreachable!(
+                "read_stream should only be used for streams that are part of the main Modular image"
+            ),
         };
 
         let all_indices = &self.section_buffer_indices[section_id];
         let read_count = self.section_read_counts[section_id];
         if read_count == 0 {
-            if section_id == 1 {
-                self.delayed_ready_sections
-                    .lock()
-                    .unwrap()
-                    .insert((section_id, grid));
+            return if let Some(pass_to_pipeline) = pass_to_pipeline {
+                self.run_transforms(frame_header, pass_to_pipeline)
             } else {
-                self.mark_section_ready(section_id, grid);
-            }
-            if let Some(pass_to_pipeline) = pass_to_pipeline {
-                self.run_transforms(frame_header, pass_to_pipeline)?;
-            }
-            return Ok(());
+                Ok(())
+            };
         }
 
         let mut scratch = self.recycler.modular_scratch.get();
         if read_count < all_indices.len() {
-            let all_empty = all_indices.iter().all(|&b| {
+            let is_all_empty = all_indices.iter().all(|&b| {
                 let size = self.buffer_info[b].buffer_grid[grid].size;
                 size.0 == 0 || size.1 == 0
             });
-            if !all_empty {
+            if !is_all_empty {
                 let mut peek_br = br.clone();
-                let group_header = GroupHeader::read(&mut peek_br)?;
-                if group_header.transforms.is_empty() {
+                let header = GroupHeader::read(&mut peek_br)?;
+                if header.transforms.is_empty() {
                     *br = peek_br;
-                    let mut full_samples = 0usize;
-                    let mut full_width = 0usize;
+                    let mut full_num_samples = 0usize;
+                    let mut full_image_width = 0usize;
                     for &b in all_indices {
                         let size = self.buffer_info[b].buffer_grid[grid].size;
-                        if size.0 != 0 && size.1 != 0 {
-                            full_samples += size.0 * size.1;
-                            full_width = full_width.max(size.0);
+                        if size != (0, 0) {
+                            full_num_samples += size.0 * size.1;
+                            full_image_width = full_image_width.max(size.0);
                         }
                     }
                     with_buffers(
@@ -808,21 +910,19 @@ impl FullModularImage {
                                 buffers,
                                 self.storage,
                                 stream.get_id(frame_header),
-                                Some(group_header),
+                                Some(header),
                                 global_tree,
                                 br,
                                 None,
                                 &mut scratch,
                                 &self.recycler,
                                 self.level5_limits,
-                                Some((full_samples, full_width)),
+                                Some((full_num_samples, full_image_width)),
                             )?;
                             Ok(())
                         },
                     )?;
                 } else {
-                    // Local transforms can change channel order, so decode the complete stream
-                    // rather than risking a partial decode with incorrect channel dependencies.
                     with_buffers(
                         &self.buffer_info,
                         all_indices,
@@ -845,11 +945,14 @@ impl FullModularImage {
                             Ok(())
                         },
                     )?;
-                    for &b in &all_indices[read_count..] {
-                        if let Some(chan) = self.buffer_info[b].buffer_grid[grid]
-                            .data.try_write().unwrap().take()
+                    for &buffer in &all_indices[read_count..] {
+                        if let Some(channel) = self.buffer_info[buffer].buffer_grid[grid]
+                            .data
+                            .try_write()
+                            .unwrap()
+                            .take()
                         {
-                            self.recycler.recycle_raw_buffer(chan.data);
+                            self.recycler.recycle_raw_buffer(channel.data);
                         }
                     }
                 }
@@ -880,13 +983,11 @@ impl FullModularImage {
         }
         drop(scratch);
 
-        for b in all_indices[..read_count].iter().copied() {
-            self.buffer_info[b].buffer_grid[grid]
+        for buffer in all_indices[..read_count].iter().copied() {
+            self.buffer_info[buffer].buffer_grid[grid]
                 .extract_needed_borders(self.storage, &self.recycler)?;
         }
-
-        self.has_decoded_data
-            .fetch_or(read_count > 0, Ordering::Relaxed);
+        self.has_decoded_data.fetch_or(true, Ordering::Relaxed);
 
         if section_id == 1 {
             self.delayed_ready_sections
@@ -918,58 +1019,36 @@ impl FullModularImage {
     }
 
     fn mark_section_ready(&self, section_id: usize, grid: usize) {
-        // Skipped residuals are known-zero inputs. They still need to release current
-        // dependencies so the corresponding squeeze can use its average channel directly.
-        for buf in self.section_buffer_indices[section_id].iter().copied() {
+        let read_count = self.section_read_counts[section_id];
+        for buf in self.section_buffer_indices[section_id][..read_count]
+            .iter()
+            .copied()
+        {
             self.update_deps(buf, grid);
         }
     }
 
     pub fn mark_final(&mut self, section_id: usize, grid: usize) {
-        self.mark_final_with_read_count(section_id, grid, self.section_read_counts[section_id]);
-    }
-
-    pub fn mark_skipped_final(&mut self, section_id: usize, grid: usize) {
-        self.mark_final_with_read_count(section_id, grid, 0);
-    }
-
-    fn mark_final_with_read_count(&mut self, section_id: usize, grid: usize, read_count: usize) {
-        if read_count == 0 {
-            self.delayed_ready_sections
-                .lock()
-                .unwrap()
-                .insert((section_id, grid));
-            // Also release dependencies immediately if this section is being finalized after
-            // prepare_render() has already installed them. The delayed entry is harmless then:
-            // update_deps drains each buffer's current-use list exactly once.
-            self.mark_section_ready(section_id, grid);
-        }
-        if !self.finalized_sections.insert((section_id, grid)) {
-            return;
-        }
         let mut buffer_stack = vec![];
         let mut stack = vec![];
-        for (i, b) in self.section_buffer_indices[section_id].iter().enumerate() {
-            buffer_stack.push((*b, grid, i >= read_count));
+        let read_count = self.section_read_counts[section_id];
+        for b in self.section_buffer_indices[section_id][..read_count].iter() {
+            buffer_stack.push((*b, grid));
         }
         loop {
-            if let Some((b, g, skipped)) = buffer_stack.pop() {
+            if let Some((b, g)) = buffer_stack.pop() {
                 let buf = &mut self.buffer_info[b];
                 let grid = &mut buf.buffer_grid[g];
-                if !skipped && grid.data_status == DataStatus::Final {
+                if grid.data_status == DataStatus::Final {
                     continue;
                 }
-                if !skipped {
-                    self.rerendered_buffers.insert((b, g));
-                    grid.data_status = DataStatus::Final;
-                    grid.remaining_uses
-                        .store(grid.full_uses_count_final, Ordering::Relaxed);
-                }
-                // Keep skipped residuals at DataStatus::Zero so squeeze can select the
-                // exact coarser average level. Their final dependencies must still be released.
+                self.rerendered_buffers.insert((b, g));
                 for v in grid.used_by_transforms_final.iter() {
                     stack.push(*v);
                 }
+                grid.data_status = DataStatus::Final;
+                grid.remaining_uses
+                    .store(grid.full_uses_count_final, Ordering::Relaxed);
             }
             if let Some(v) = stack.pop() {
                 if !self.transform_steps[v].final_dep_ready() {
@@ -977,7 +1056,7 @@ impl FullModularImage {
                 }
                 self.pending_transforms.insert(v);
                 for &(b, g) in self.transform_steps[v].outputs(&self.buffer_info).iter() {
-                    buffer_stack.push((b, g, false));
+                    buffer_stack.push((b, g));
                 }
             }
             if stack.is_empty() && buffer_stack.is_empty() {
@@ -1008,7 +1087,7 @@ impl FullModularImage {
                 grid,
                 order_only,
             } in self.transform_steps[t]
-                .dependencies(&self.buffer_info)
+                .dependencies(&self.buffer_info, frame_header)
                 .iter()
             {
                 let buf = &mut self.buffer_info[*buffer].buffer_grid[*grid];
@@ -1045,11 +1124,7 @@ impl FullModularImage {
         }
         for t in self.pending_transforms.iter().cloned() {
             if self.transform_steps[t].ready_for_final_render() {
-                // When downsampling skips squeeze residuals, render from the deepest average
-                // channel that still matches the requested resolution instead of reconstructing
-                // an extra squeeze level with zero residual data.
-                let upsample = self.compute_squeeze_upsample(t);
-                self.transform_steps[t].set_squeeze_upsample(upsample);
+                self.transform_steps[t].set_squeeze_upsample(None);
             }
             // If this will produce output, tell the caller.
             if let Some((g, c)) = self.transform_steps[t].output_info() {
@@ -1062,7 +1137,7 @@ impl FullModularImage {
                 grid,
                 order_only,
             } in self.transform_steps[t]
-                .dependencies(&self.buffer_info)
+                .dependencies(&self.buffer_info, frame_header)
                 .iter()
             {
                 if self.rerendered_buffers.contains(&(*buffer, *grid)) {

@@ -55,6 +55,7 @@ impl<Pipeline: RenderPipeline> RenderPipelineBuilder<Pipeline> {
                         .collect(),
                 ],
                 input_size: size,
+                crop_origin: (0, 0),
                 log_group_size,
                 group_count: (size.0.shrc(log_group_size), size.1.shrc(log_group_size)),
                 stages: vec![],
@@ -173,8 +174,13 @@ impl<Pipeline: RenderPipeline> RenderPipelineBuilder<Pipeline> {
 
     pub fn with_channel_output_downsamples(mut self, levels: Vec<u8>) -> Self {
         assert_eq!(levels.len(), self.shared.num_channels());
-        debug_assert!(levels.iter().all(|&level| level <= 6));
+        debug_assert!(levels.iter().all(|&level| level <= 3));
         self.shared.channel_output_downsamples = levels;
+        self
+    }
+
+    pub fn with_crop_origin(mut self, crop_origin: (usize, usize)) -> Self {
+        self.shared.crop_origin = crop_origin;
         self
     }
 
