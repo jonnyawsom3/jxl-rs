@@ -384,7 +384,6 @@ impl Frame {
     fn downsampling_shift_for_current_frame(&self) -> usize {
         let header = &self.header;
         if header.can_be_referenced
-            || header.have_crop
             || header.needs_blending()
             || header.has_patches()
             || header.has_splines()
