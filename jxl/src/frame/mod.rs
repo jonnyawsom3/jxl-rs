@@ -12,10 +12,7 @@ use modular::{FullModularImage, ModularStorage, Tree};
 use quant_weights::DequantMatrices;
 use quantizer::{LfQuantFactors, QuantizerParams};
 
-use crate::api::{
-    AlphaMode, JxlColorType, JxlDecoderOptions, JxlParallelRunner, JxlPixelFormat,
-    JxlProgressiveStatus,
-};
+use crate::api::{AlphaMode, JxlDecoderOptions, JxlParallelRunner, JxlProgressiveStatus};
 use crate::entropy_coding::decode::Histograms;
 use crate::error::Result;
 use crate::features::epf::SigmaSource;
@@ -136,17 +133,16 @@ pub struct DecoderState {
     pub alpha_mode: AlphaMode,
     pub adjust_orientation: bool,
     pub output_downsampling_shift: u32,
-    // Crop region in unoriented image coordinates, before downsampling.
-    pub output_crop_region: Rect,
     // This rect is already unoriented and downsampled.
     pub output_viewport: Rect,
+    // The crop region before output downsampling, in codestream coordinates.
+    pub output_crop_region: Rect,
     pub level5_limits: bool,
     pub sample_limit: Option<usize>,
     // Whether the latest level 1 LF frame was fully rendered.
     // If this is set to `true`, early flushing in the main frame
     // (before HF is available) will do nothing.
     pub lf_frame_was_rendered: bool,
-    pub direct_output_lf_level: Option<u32>,
 }
 
 impl DecoderState {
@@ -194,12 +190,11 @@ impl DecoderState {
             alpha_mode: options.alpha_mode,
             adjust_orientation: options.adjust_orientation,
             output_downsampling_shift: downsampling_shift as u32,
-            output_crop_region,
             output_viewport,
+            output_crop_region,
             level5_limits,
             sample_limit: options.sample_limit,
             lf_frame_was_rendered: false,
-            direct_output_lf_level: None,
         })
     }
 
@@ -370,10 +365,6 @@ pub struct Frame {
     render_pipeline: Option<Box<crate::render::LowMemoryRenderPipeline>>,
     reference_frame_data: Option<Vec<Image<f32>>>,
     lf_frame_data: Option<[Image<f32>; 3]>,
-    // This LF frame is the requested output resolution; render its HF passes directly.
-    direct_lf_output: bool,
-    // A coarser LF frame already wrote the requested output; skip this frame's rendering.
-    skip_output: bool,
     section0_render_up_to_date: bool,
     /// All LF groups are decoded and `finalize_lf` has run, so the LF can be rendered.
     lf_finalized: bool,
@@ -394,256 +385,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    // Crop-group pruning and final-frame filter decisions are only safe on the final
-    // level-0 frame, not on intermediate LF frames.
-    pub fn is_leaf_frame(header: &FrameHeader) -> bool {
-        !header.can_be_referenced && header.lf_level == 0
-    }
-
-    // Pass and squeeze pruning is relative to each frame's own LF level, so it also
-    // applies to non-referenceable secondary LF frames.
-    fn can_skip_downsampling_data(header: &FrameHeader) -> bool {
-        !header.can_be_referenced
-    }
-
-    /// Whether this LF frame can render the requested output directly at its native LF scale.
-    /// For shifts 4 and 5, the level-1 (1:8) VarDCT LF frame is selected only when its Passes
-    /// table advertises a 1:32 or 1:16 milestone. Otherwise the stored 1:8 LF image is used by
-    /// the regular frame as a fallback. Shift 6 can use the level-2 (1:64) LF frame directly.
-    pub fn can_direct_lf_output(
-        header: &FrameHeader,
-        decoder_state: &DecoderState,
-        pixel_format: &JxlPixelFormat,
-    ) -> bool {
-        let shift = decoder_state.output_downsampling_shift as usize;
-        let requested_lf_level = shift / 3;
-        let local_shift = shift.saturating_sub(3 * requested_lf_level);
-        let has_matching_passes = if requested_lf_level == 1
-            && header.encoding == Encoding::VarDCT
-            && local_shift > 0
-        {
-            header
-                .passes
-                .supports_downsampling(1usize << local_shift)
-        } else {
-            true
-        };
-        let color_supported = matches!(
-            pixel_format.color_type,
-            JxlColorType::Rgb | JxlColorType::Rgba | JxlColorType::Bgr | JxlColorType::Bgra
-        );
-        shift >= 4
-            && requested_lf_level > 0
-            && header.frame_type == FrameType::LFFrame
-            && header.lf_level as usize == requested_lf_level
-            && has_matching_passes
-            && !header.can_be_referenced
-            && !header.has_crop()
-            && !header.needs_blending()
-            && !header.has_patches()
-            && !header.has_splines()
-            && !header.has_noise()
-            && header.num_extra_channels == 0
-            && decoder_state.file_header.image_metadata.xyb_encoded
-            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty()
-            && decoder_state.direct_output_lf_level.is_none()
-            && pixel_format.color_data_format.is_some()
-            && pixel_format.extra_channel_format.is_empty()
-            && color_supported
-    }
-
-    /// Lower-resolution LF frames and the main frame are redundant once a suitable LF frame
-    /// has already written the requested output directly.
-    pub fn direct_lf_output_satisfied(
-        header: &FrameHeader,
-        decoder_state: &DecoderState,
-    ) -> bool {
-        let Some(rendered_level) = decoder_state.direct_output_lf_level else {
-            return false;
-        };
-        !header.can_be_referenced
-            && ((header.frame_type == FrameType::RegularFrame && header.has_lf_frame())
-                || (header.frame_type == FrameType::LFFrame && header.lf_level < rendered_level))
-    }
-
-    pub fn should_skip_output(&self) -> bool {
-        self.skip_output
-    }
-
-    fn local_downsampling_shift(header: &FrameHeader, decoder_state: &DecoderState) -> usize {
-        (decoder_state.output_downsampling_shift as usize)
-            .saturating_sub(3 * header.lf_level as usize)
-    }
-
-    pub fn effective_upsampling_div(
-        header: &FrameHeader,
-        decoder_state: &DecoderState,
-    ) -> usize {
-        if !Self::is_leaf_frame(header)
-            || header.has_crop()
-            || header.needs_blending()
-            || header.has_patches()
-            || header.has_splines()
-            || header.has_noise()
-            || header.upsampling <= 1
-            || decoder_state.output_downsampling_shift < header.upsampling.ilog2()
-            || !header
-                .ec_upsampling
-                .iter()
-                .all(|&x| x == header.upsampling)
-        {
-            return 1;
-        }
-
-        let u = header.upsampling as usize;
-        let crop = decoder_state.output_crop_region;
-        if crop.origin.0 % u != 0
-            || crop.origin.1 % u != 0
-            || crop.size.0 % u != 0
-            || crop.size.1 % u != 0
-        {
-            return 1;
-        }
-        u
-    }
-
-    pub fn max_needed_passes(&self) -> usize {
-        let num_passes = self.header.passes.num_passes as usize;
-        if !Self::can_skip_downsampling_data(&self.header)
-            || (self.header.frame_type == FrameType::LFFrame && !self.direct_lf_output)
-        {
-            // An LF frame that will be stored for a later frame must be complete. Only a
-            // directly rendered LF frame may stop at one of its advertised downsampling
-            // milestones; otherwise the later frame needs the full LF reconstruction.
-            return num_passes;
-        }
-
-        let local_shift = Self::local_downsampling_shift(&self.header, &self.decoder_state);
-        if local_shift == 0 {
-            return num_passes;
-        }
-
-        let effective_upsampling =
-            Self::effective_upsampling_div(&self.header, &self.decoder_state);
-        let rem_shift = local_shift.saturating_sub(effective_upsampling.ilog2() as usize);
-        if rem_shift == 0 {
-            return num_passes;
-        }
-        let rem_ds = 1usize << rem_shift;
-        let required_passes = self.header.passes.num_passes_for_downsampling(rem_ds);
-
-        if self.header.encoding == Encoding::VarDCT {
-            // VarDCT coefficient passes and Modular metadata sections share the
-            // frame's pass indices. Keep whichever stream needs the longer prefix.
-            // Extra channels can depend on every declared pass.
-            let modular_passes = self
-                .lf_global
-                .as_ref()
-                .map(|lfg| {
-                    (0..num_passes)
-                        .rev()
-                        .find(|&pass| !lfg.modular_global.hf_pass_is_empty(pass))
-                        .map_or(0, |pass| pass + 1)
-                })
-                .unwrap_or(num_passes);
-            let vardct_passes = if self.header.num_extra_channels > 0 {
-                num_passes
-            } else {
-                required_passes
-            };
-            vardct_passes.max(modular_passes)
-        } else {
-            // Modular progressive passes use the same downsampling milestones.
-            // Squeeze-pruned empty sections do not renumber later pass indices.
-            required_passes
-        }
-    }
-
-    pub fn has_skipped_hf_channels(&self) -> bool {
-        self.lf_global
-            .as_ref()
-            .is_some_and(|lfg| lfg.modular_global.has_skipped_hf_channels())
-    }
-
-    pub fn needed_hf_group(&self, group: usize) -> bool {
-        let Some(lfg) = &self.lf_global else {
-            return true;
-        };
-        Self::needed_hf_group_with(
-            &self.header,
-            &self.decoder_state,
-            lfg.modular_global.has_cross_group_deps(),
-            group,
-        )
-    }
-
-    pub fn needed_hf_group_with(
-        header: &FrameHeader,
-        decoder_state: &DecoderState,
-        has_cross_group_deps: bool,
-        group: usize,
-    ) -> bool {
-        if !Self::is_leaf_frame(header) || header.has_crop() || has_cross_group_deps {
-            return true;
-        }
-        let crop = decoder_state.output_crop_region;
-        if crop.origin == (0, 0)
-            && crop.size == decoder_state.file_header.codestream_image_size()
-        {
-            return true;
-        }
-
-        let level_scale = 1usize << (3 * header.lf_level as usize);
-        let u = header.upsampling as usize;
-        let group_px = header.group_dim() * u * level_scale;
-        let halo = (group_px + 64 * u * level_scale)
-            .max(2 * (1usize << decoder_state.output_downsampling_shift));
-        let r = header.group_rect(group);
-        let gx0 = r.origin.0 * u * level_scale;
-        let gy0 = r.origin.1 * u * level_scale;
-        let gx1 = gx0 + r.size.0 * u * level_scale;
-        let gy1 = gy0 + r.size.1 * u * level_scale;
-        let cx0 = crop.origin.0.saturating_sub(halo);
-        let cy0 = crop.origin.1.saturating_sub(halo);
-        let cx1 = crop.end().0.saturating_add(halo);
-        let cy1 = crop.end().1.saturating_add(halo);
-        gx0 < cx1 && gx1 > cx0 && gy0 < cy1 && gy1 > cy0
-    }
-
-    pub fn needed_lf_group(&self, lf_group: usize) -> bool {
-        let Some(lfg) = &self.lf_global else {
-            return true;
-        };
-        if !Self::is_leaf_frame(&self.header)
-            || self.header.has_crop()
-            || lfg.modular_global.has_cross_group_deps()
-        {
-            return true;
-        }
-        let crop = self.decoder_state.output_crop_region;
-        if crop.origin == (0, 0)
-            && crop.size == self.decoder_state.file_header.codestream_image_size()
-        {
-            return true;
-        }
-
-        let level_scale = 1usize << (3 * self.header.lf_level as usize);
-        let u = self.header.upsampling as usize;
-        let group_px = self.header.group_dim() * u * level_scale;
-        let halo = (group_px + 80 * u * level_scale)
-            .max(2 * (1usize << self.decoder_state.output_downsampling_shift));
-        let r = self.header.lf_group_rect(lf_group);
-        let gx0 = r.origin.0 * 8 * u * level_scale;
-        let gy0 = r.origin.1 * 8 * u * level_scale;
-        let gx1 = gx0 + r.size.0 * 8 * u * level_scale;
-        let gy1 = gy0 + r.size.1 * 8 * u * level_scale;
-        let cx0 = crop.origin.0.saturating_sub(halo);
-        let cy0 = crop.origin.1.saturating_sub(halo);
-        let cx1 = crop.end().0.saturating_add(halo);
-        let cy1 = crop.end().1.saturating_add(halo);
-        gx0 < cx1 && gx1 > cx0 && gy0 < cy1 && gy1 > cy0
-    }
-
     pub fn toc(&self) -> &Toc {
         &self.toc
     }
@@ -654,6 +395,158 @@ impl Frame {
 
     pub fn progressive_status(&self) -> Option<JxlProgressiveStatus> {
         self.group_status.progressive_status
+    }
+
+    pub fn is_leaf_frame(header: &FrameHeader) -> bool {
+        !header.can_be_referenced
+    }
+
+    pub fn effective_upsampling_div(
+        header: &FrameHeader,
+        decoder_state: &DecoderState,
+    ) -> usize {
+        if !Self::is_leaf_frame(header)
+            || header.lf_level != 0
+            || header.have_crop
+            || header.needs_blending()
+            || header.has_patches()
+            || header.has_splines()
+            || header.has_noise()
+            || header.upsampling <= 1
+            || decoder_state.output_downsampling_shift < header.upsampling.ilog2()
+            || !header.ec_upsampling.iter().all(|&x| x == header.upsampling)
+        {
+            return 1;
+        }
+
+        let u = header.upsampling as usize;
+        let crop = decoder_state.output_crop_region;
+        if !crop.origin.0.is_multiple_of(u)
+            || !crop.origin.1.is_multiple_of(u)
+            || !crop.size.0.is_multiple_of(u)
+            || !crop.size.1.is_multiple_of(u)
+        {
+            return 1;
+        }
+        u
+    }
+
+    fn local_downsampling_shift(&self) -> usize {
+        (self.decoder_state.output_downsampling_shift as usize)
+            .saturating_sub(3 * self.header.lf_level as usize)
+    }
+
+    pub fn max_needed_passes(&self) -> usize {
+        let num_passes = self.header.passes.num_passes as usize;
+        if !Self::is_leaf_frame(&self.header) {
+            return num_passes;
+        }
+
+        let eff_up = Self::effective_upsampling_div(&self.header, &self.decoder_state);
+        let local_shift = self.local_downsampling_shift()
+            .saturating_sub(eff_up.ilog2() as usize);
+        if local_shift == 0 {
+            return num_passes;
+        }
+
+        let modular_passes = self
+            .lf_global
+            .as_ref()
+            .map(|lfg| {
+                (0..num_passes)
+                    .rev()
+                    .find(|&p| !lfg.modular_global.hf_pass_is_empty(p))
+                    .map_or(0, |p| p + 1)
+            })
+            .unwrap_or(num_passes);
+
+        let vardct_passes = if self.header.encoding == Encoding::VarDCT {
+            if local_shift >= 3 {
+                0
+            } else {
+                self.header.passes.num_passes_for_downsampling(1usize << local_shift)
+            }
+        } else {
+            0
+        };
+        vardct_passes.max(modular_passes)
+    }
+
+    pub fn has_skipped_hf_channels(&self) -> bool {
+        self.lf_global
+            .as_ref()
+            .is_some_and(|lfg| lfg.modular_global.has_skipped_hf_channels())
+    }
+
+    pub fn needed_hf_group(&self, group: usize) -> bool {
+        let cross_group = self
+            .lf_global
+            .as_ref()
+            .is_some_and(|lfg| lfg.modular_global.has_cross_group_deps());
+        Self::needed_hf_group_with(&self.header, &self.decoder_state, cross_group, group)
+    }
+
+    pub fn needed_hf_group_with(
+        header: &FrameHeader,
+        decoder_state: &DecoderState,
+        has_cross_group_deps: bool,
+        group: usize,
+    ) -> bool {
+        if !Self::is_leaf_frame(header) || header.have_crop || has_cross_group_deps {
+            return true;
+        }
+        let crop = decoder_state.output_crop_region;
+        let full = decoder_state.file_header.codestream_image_size();
+        if crop.origin == (0, 0) && crop.size == full {
+            return true;
+        }
+
+        let scale = 1usize << (3 * header.lf_level as usize);
+        let u = header.upsampling as usize;
+        let group_px = header.group_dim() * u * scale;
+        let halo = (group_px + 64 * u * scale)
+            .max(2 * (1usize << decoder_state.output_downsampling_shift));
+        let r = header.group_rect(group);
+        let gx0 = r.origin.0 * u * scale;
+        let gy0 = r.origin.1 * u * scale;
+        let gx1 = gx0 + r.size.0 * u * scale;
+        let gy1 = gy0 + r.size.1 * u * scale;
+        let cx0 = crop.origin.0.saturating_sub(halo);
+        let cy0 = crop.origin.1.saturating_sub(halo);
+        let cx1 = crop.end().0.saturating_add(halo);
+        let cy1 = crop.end().1.saturating_add(halo);
+        gx0 < cx1 && gx1 > cx0 && gy0 < cy1 && gy1 > cy0
+    }
+
+    pub fn needed_lf_group(&self, group: usize) -> bool {
+        let cross_group = self
+            .lf_global
+            .as_ref()
+            .is_some_and(|lfg| lfg.modular_global.has_cross_group_deps());
+        if !Self::is_leaf_frame(&self.header) || self.header.have_crop || cross_group {
+            return true;
+        }
+        let crop = self.decoder_state.output_crop_region;
+        let full = self.decoder_state.file_header.codestream_image_size();
+        if crop.origin == (0, 0) && crop.size == full {
+            return true;
+        }
+
+        let scale = 1usize << (3 * self.header.lf_level as usize);
+        let u = self.header.upsampling as usize;
+        let group_px = self.header.group_dim() * u * scale;
+        let halo = (group_px + 80 * u * scale)
+            .max(2 * (1usize << self.decoder_state.output_downsampling_shift));
+        let r = self.header.lf_group_rect(group);
+        let gx0 = r.origin.0 * 8 * u * scale;
+        let gy0 = r.origin.1 * 8 * u * scale;
+        let gx1 = gx0 + r.size.0 * 8 * u * scale;
+        let gy1 = gy0 + r.size.1 * 8 * u * scale;
+        let cx0 = crop.origin.0.saturating_sub(halo);
+        let cy0 = crop.origin.1.saturating_sub(halo);
+        let cx1 = crop.end().0.saturating_add(halo);
+        let cy1 = crop.end().1.saturating_add(halo);
+        gx0 < cx1 && gx1 > cx0 && gy0 < cy1 && gy1 > cy0
     }
 
     fn has_separate_8x_lf(&self) -> bool {
@@ -815,9 +708,6 @@ impl Frame {
 
         if self.header.lf_level != 0 {
             self.decoder_state.lf_frames[(self.header.lf_level - 1) as usize] = self.lf_frame_data;
-        }
-        if self.header.frame_type == FrameType::RegularFrame {
-            self.decoder_state.direct_output_lf_level = None;
         }
         Ok(self.decoder_state)
     }

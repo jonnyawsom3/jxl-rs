@@ -67,7 +67,7 @@ pub enum TransformStep {
 
 #[derive(Debug)]
 pub struct TransformStepChunk {
-    pub(in crate::frame::modular) step: TransformStep,
+    pub(super) step: TransformStep,
 
     // Grid position this transform should produce.
     // Note that this is a lie for Palette with AverageAll or Weighted, as the transform with
@@ -298,9 +298,8 @@ impl SqueezeInfo {
                 buf_res.mark_used(buf_res.can_consume(is_final), recycler);
             }
             Self::Upsample { upsample: u, .. } => {
-                assert!(!is_final);
                 let buf = &buffers[u.source_buf].buffer_grid[u.source_grid];
-                buf.mark_used(buf.can_consume(false), recycler);
+                buf.mark_used(buf.can_consume(is_final), recycler);
             }
         }
     }
@@ -989,7 +988,6 @@ impl TransformStepChunk {
                             upsample: u,
                             out_rect,
                         } => {
-                            assert!(!is_final);
                             assert_eq!(bufs.len(), 1);
                             let view = info.borrow_upsample_view(buffers, frame_header);
                             let scratch = &mut scratch_space.smooth_upsample_scratch;

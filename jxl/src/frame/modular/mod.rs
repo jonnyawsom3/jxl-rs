@@ -255,8 +255,9 @@ pub struct FullModularImage {
     // List of buffer indices of the channels of the modular image encoded in each kind of section.
     // In order, LfGlobal, LfGroup, HfGroup(pass 0), ..., HfGroup(last pass).
     section_buffer_indices: Vec<Vec<usize>>,
-    // Prefix of each section's encoded channels that must be decoded. HF squeeze
-    // residuals beyond this prefix can be reconstructed by the inverse squeeze.
+    // Number of leading buffers in each section that actually need to be decoded (may be smaller
+    // than `section_buffer_indices[s].len()` for HF sections when downsampling skips fine
+    // squeeze residuals).
     section_read_counts: Vec<usize>,
     has_skipped_hf_channels: bool,
     has_cross_group_deps: bool,
@@ -269,6 +270,7 @@ pub struct FullModularImage {
     pending_transforms: BTreeSet<usize>,
     rerendered_buffers: HashSet<(usize, usize)>,
     delayed_ready_sections: Mutex<BTreeSet<(usize, usize)>>,
+    finalized_sections: HashSet<(usize, usize)>,
     // Whether each channel is used or not by the render pipeline.
     pipeline_used_channels: Vec<bool>,
     // Stack of transforms that are ready to process
@@ -376,11 +378,12 @@ impl FullModularImage {
         }
 
         if channels.is_empty() {
+            let num_sections = 2 + frame_header.passes.num_passes as usize;
             return Ok(Self {
                 buffer_info: vec![],
                 transform_steps: vec![],
-                section_buffer_indices: vec![vec![]; 2 + frame_header.passes.num_passes as usize],
-                section_read_counts: vec![0; 2 + frame_header.passes.num_passes as usize],
+                section_buffer_indices: vec![vec![]; num_sections],
+                section_read_counts: vec![0; num_sections],
                 has_skipped_hf_channels: false,
                 has_cross_group_deps: false,
                 can_do_partial_render: true,
@@ -394,6 +397,7 @@ impl FullModularImage {
                 pending_transforms: BTreeSet::new(),
                 rerendered_buffers: HashSet::new(),
                 delayed_ready_sections: Mutex::new(BTreeSet::new()),
+                finalized_sections: HashSet::new(),
                 recycler,
                 storage,
                 level5_limits,
@@ -565,62 +569,62 @@ impl FullModularImage {
         });
 
         let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
-
-        // Any transform other than same-grid RCT may need data from another group.
-        // Keep crop-group pruning conservative in those cases.
+        // Cropping may discard groups only when every transform is group-local. Squeeze and
+        // palette transforms can depend on neighboring tiles; RCT is group-local only when all
+        // of its inputs and outputs use HF/whole-image grids.
         let has_cross_group_deps = has_small_group_tiles
-            || transform_steps.iter().any(|ts| match &ts.step {
-            transforms::step::TransformStep::Output { .. } => false,
-            transforms::step::TransformStep::Rct {
-                buf_in, buf_out, ..
-            } => {
-                !matches!(
-                    buffer_info[buf_in[0]].grid_kind,
-                    ModularGridKind::Hf | ModularGridKind::None
-                ) || !matches!(
-                    buffer_info[buf_out[0]].grid_kind,
-                    ModularGridKind::Hf | ModularGridKind::None
-                )
-            }
-            _ => true,
-        });
+            || transform_steps.iter().any(|chunk| match &chunk.step {
+                transforms::step::TransformStep::Output { .. } => false,
+                transforms::step::TransformStep::Rct {
+                    buf_in, buf_out, ..
+                } => {
+                    !matches!(
+                        buffer_info[buf_in[0]].grid_kind,
+                        ModularGridKind::Hf | ModularGridKind::None
+                    ) || !matches!(
+                        buffer_info[buf_out[0]].grid_kind,
+                        ModularGridKind::Hf | ModularGridKind::None
+                    )
+                }
+                _ => true,
+            });
 
-        // Section channel order is sorted by coded channel id. Only trim a suffix:
-        // the entropy decoder reads a channel prefix, so this remains safe for both
-        // out-of-place and fully in-place squeeze layouts. ChannelInfo::shift already
-        // includes the original 4:2:0 sampling offset and each squeeze axis, so compare
-        // it directly with the absolute requested downsampling shift on both axes.
         let mut section_read_counts: Vec<usize> =
             section_buffer_indices.iter().map(Vec::len).collect();
         let mut has_skipped_hf_channels = false;
         if can_do_partial_render && ds_shift > 0 {
             let mut skippable_residual = vec![false; buffer_info.len()];
-            for ts in &transform_steps {
-                if let transforms::step::TransformStep::HSqueeze {
-                    buf_in, buf_out, ..
-                }
-                | transforms::step::TransformStep::VSqueeze {
-                    buf_in, buf_out, ..
-                } = &ts.step
-                {
-                    let residual = buf_in[1];
-                    if buffer_info[residual].coded_channel_id >= 0
-                        && !buffer_info[*buf_out].info.followed_by_palette
-                        && buffer_info[residual]
-                            .info
-                            .shift
-                            .is_some_and(|(sx, sy)| sx <= ds_shift && sy <= ds_shift)
-                    {
-                        skippable_residual[residual] = true;
+            for chunk in &transform_steps {
+                let (residual, output, horizontal) = match &chunk.step {
+                    transforms::step::TransformStep::HSqueeze { buf_in, buf_out, .. } => {
+                        (buf_in[1], *buf_out, true)
                     }
+                    transforms::step::TransformStep::VSqueeze { buf_in, buf_out, .. } => {
+                        (buf_in[1], *buf_out, false)
+                    }
+                    _ => continue,
+                };
+                let residual_info = &buffer_info[residual];
+                let channel_shift = residual_info.info.shift.unwrap_or((0, 0));
+                // Only compare the axis that this squeeze split. This is important for
+                // 4:2:0, where the residual retains a finer sampling shift on the other axis.
+                let residual_shift = if horizontal {
+                    channel_shift.0
+                } else {
+                    channel_shift.1
+                };
+                if residual_info.coded_channel_id >= 0
+                    && !buffer_info[output].info.followed_by_palette
+                    && ds_shift >= residual_shift
+                {
+                    skippable_residual[residual] = true;
                 }
             }
 
-            // The residual buffers are assigned ids in channel order by meta_apply.
-            // Only skip a suffix of each section; if an in-place transform leaves other
-            // channels after the residuals, retain the whole section rather than
-            // changing the entropy-coded channel order.
-            for section in 2..section_buffer_indices.len() {
+            // A modular substream is entropy-coded in channel order. We can safely stop after
+            // a prefix only when every omitted channel is a trailing residual; in-place
+            // squeeze layouts that interleave required channels therefore fall back to decoding.
+            for section in 1..section_buffer_indices.len() {
                 let indices = &section_buffer_indices[section];
                 let mut keep_len = indices.len();
                 while keep_len > 0 && skippable_residual[indices[keep_len - 1]] {
@@ -651,6 +655,7 @@ impl FullModularImage {
             pending_transforms: BTreeSet::new(),
             rerendered_buffers: HashSet::new(),
             delayed_ready_sections: Mutex::new(BTreeSet::new()),
+            finalized_sections: HashSet::new(),
             recycler,
             storage,
             level5_limits,
@@ -768,85 +773,73 @@ impl FullModularImage {
         let all_indices = &self.section_buffer_indices[section_id];
         let read_count = self.section_read_counts[section_id];
         if read_count == 0 {
-            let Some(pass_to_pipeline) = pass_to_pipeline else {
-                return Ok(());
-            };
-            // A section whose channels are all skipped can be discarded without decoding
-            // its samples only when it has no local transforms. Local transforms still need
-            // their channel layout and must take the regular decode path.
-            if all_indices.is_empty()
-                || all_indices.iter().all(|&b| {
-                    let size = self.buffer_info[b].buffer_grid[grid].size;
-                    size.0 == 0 || size.1 == 0
-                })
-            {
-                return self.run_transforms(frame_header, pass_to_pipeline);
+            if section_id == 1 {
+                self.delayed_ready_sections
+                    .lock()
+                    .unwrap()
+                    .insert((section_id, grid));
+            } else {
+                self.mark_section_ready(section_id, grid);
             }
-            let mut peek_br = br.clone();
-            let local_header = GroupHeader::read(&mut peek_br)?;
-            if local_header.transforms.is_empty() {
-                *br = peek_br;
-                return self.run_transforms(frame_header, pass_to_pipeline);
+            if let Some(pass_to_pipeline) = pass_to_pipeline {
+                self.run_transforms(frame_header, pass_to_pipeline)?;
             }
+            return Ok(());
         }
 
         let mut scratch = self.recycler.modular_scratch.get();
         if read_count < all_indices.len() {
-            let is_all_empty = all_indices.iter().all(|&b| {
+            let all_empty = all_indices.iter().all(|&b| {
                 let size = self.buffer_info[b].buffer_grid[grid].size;
                 size.0 == 0 || size.1 == 0
             });
-            if !is_all_empty {
+            if !all_empty {
                 let mut peek_br = br.clone();
-                let header = GroupHeader::read(&mut peek_br)?;
-                if header.transforms.is_empty() {
+                let group_header = GroupHeader::read(&mut peek_br)?;
+                if group_header.transforms.is_empty() {
                     *br = peek_br;
-                    let (full_num_samples, full_image_width) = all_indices.iter().fold(
-                        (0usize, 0usize),
-                        |(samples, width), &b| {
-                            let size = self.buffer_info[b].buffer_grid[grid].size;
-                            if size.0 == 0 || size.1 == 0 {
-                                (samples, width)
-                            } else {
-                                (samples + size.0 * size.1, width.max(size.0))
-                            }
-                        },
-                    );
+                    let mut full_samples = 0usize;
+                    let mut full_width = 0usize;
+                    for &b in all_indices {
+                        let size = self.buffer_info[b].buffer_grid[grid].size;
+                        if size.0 != 0 && size.1 != 0 {
+                            full_samples += size.0 * size.1;
+                            full_width = full_width.max(size.0);
+                        }
+                    }
                     with_buffers(
                         &self.buffer_info,
                         &all_indices[..read_count],
                         grid,
                         &self.recycler,
-                        |bufs| {
+                        |buffers| {
                             decode_modular_subbitstream(
-                                bufs,
+                                buffers,
                                 self.storage,
                                 stream.get_id(frame_header),
-                                Some(header),
+                                Some(group_header),
                                 global_tree,
                                 br,
                                 None,
                                 &mut scratch,
                                 &self.recycler,
                                 self.level5_limits,
-                                Some((full_num_samples, full_image_width)),
+                                Some((full_samples, full_width)),
                             )?;
                             Ok(())
                         },
                     )?;
                 } else {
-                    // Local transforms change the group channel layout. Decode all encoded
-                    // channels to preserve that layout, then release residuals not needed at
-                    // the requested resolution. The inverse transform uses its squeeze-only
-                    // upsample path for those zero-status residual buffers.
+                    // Local transforms can change channel order, so decode the complete stream
+                    // rather than risking a partial decode with incorrect channel dependencies.
                     with_buffers(
                         &self.buffer_info,
                         all_indices,
                         grid,
                         &self.recycler,
-                        |bufs| {
+                        |buffers| {
                             decode_modular_subbitstream(
-                                bufs,
+                                buffers,
                                 self.storage,
                                 stream.get_id(frame_header),
                                 None,
@@ -862,13 +855,10 @@ impl FullModularImage {
                         },
                     )?;
                     for &b in &all_indices[read_count..] {
-                        if let Some(channel) = self.buffer_info[b].buffer_grid[grid]
-                            .data
-                            .try_write()
-                            .unwrap()
-                            .take()
+                        if let Some(chan) = self.buffer_info[b].buffer_grid[grid]
+                            .data.try_write().unwrap().take()
                         {
-                            self.recycler.recycle_raw_buffer(channel.data);
+                            self.recycler.recycle_raw_buffer(chan.data);
                         }
                     }
                 }
@@ -879,9 +869,9 @@ impl FullModularImage {
                 all_indices,
                 grid,
                 &self.recycler,
-                |bufs| {
+                |buffers| {
                     decode_modular_subbitstream(
-                        bufs,
+                        buffers,
                         self.storage,
                         stream.get_id(frame_header),
                         None,
@@ -937,47 +927,48 @@ impl FullModularImage {
     }
 
     fn mark_section_ready(&self, section_id: usize, grid: usize) {
-        // A skipped suffix is still a ready, all-zero input to its inverse squeeze
-        // transform. Notify dependencies for the full coded channel list, not only the
-        // decoded prefix, so the transform can select its smooth-upsample path.
+        // Skipped residuals are known-zero inputs. They still need to release current
+        // dependencies so the corresponding squeeze can use its average channel directly.
         for buf in self.section_buffer_indices[section_id].iter().copied() {
             self.update_deps(buf, grid);
         }
     }
 
     pub fn mark_final(&mut self, section_id: usize, grid: usize) {
+        self.mark_final_with_read_count(section_id, grid, self.section_read_counts[section_id]);
+    }
+
+    pub fn mark_skipped_final(&mut self, section_id: usize, grid: usize) {
+        self.mark_final_with_read_count(section_id, grid, 0);
+    }
+
+    fn mark_final_with_read_count(&mut self, section_id: usize, grid: usize, read_count: usize) {
+        if !self.finalized_sections.insert((section_id, grid)) {
+            return;
+        }
         let mut buffer_stack = vec![];
         let mut stack = vec![];
-        let read_count = self.section_read_counts[section_id];
-        for (i, &b) in self.section_buffer_indices[section_id].iter().enumerate() {
-            if i < read_count {
-                buffer_stack.push((b, grid));
-            } else {
-                // Omitted residual channels remain DataStatus::Zero (and have no
-                // allocation). They must nevertheless satisfy their final dependency
-                // so the squeeze can reconstruct the output from the average channel.
-                let buf_grid = &self.buffer_info[b].buffer_grid[grid];
-                debug_assert_eq!(buf_grid.data_status, DataStatus::Zero);
-                self.rerendered_buffers.insert((b, grid));
-                for &step in buf_grid.used_by_transforms_final.iter() {
-                    stack.push(step);
-                }
-            }
+        for (i, b) in self.section_buffer_indices[section_id].iter().enumerate() {
+            buffer_stack.push((*b, grid, i >= read_count));
         }
         loop {
-            if let Some((b, g)) = buffer_stack.pop() {
+            if let Some((b, g, skipped)) = buffer_stack.pop() {
                 let buf = &mut self.buffer_info[b];
                 let grid = &mut buf.buffer_grid[g];
-                if grid.data_status == DataStatus::Final {
+                if !skipped && grid.data_status == DataStatus::Final {
                     continue;
                 }
-                self.rerendered_buffers.insert((b, g));
+                if !skipped {
+                    self.rerendered_buffers.insert((b, g));
+                    grid.data_status = DataStatus::Final;
+                    grid.remaining_uses
+                        .store(grid.full_uses_count_final, Ordering::Relaxed);
+                }
+                // Keep skipped residuals at DataStatus::Zero so squeeze can select the
+                // exact coarser average level. Their final dependencies must still be released.
                 for v in grid.used_by_transforms_final.iter() {
                     stack.push(*v);
                 }
-                grid.data_status = DataStatus::Final;
-                grid.remaining_uses
-                    .store(grid.full_uses_count_final, Ordering::Relaxed);
             }
             if let Some(v) = stack.pop() {
                 if !self.transform_steps[v].final_dep_ready() {
@@ -985,7 +976,7 @@ impl FullModularImage {
                 }
                 self.pending_transforms.insert(v);
                 for &(b, g) in self.transform_steps[v].outputs(&self.buffer_info).iter() {
-                    buffer_stack.push((b, g));
+                    buffer_stack.push((b, g, false));
                 }
             }
             if stack.is_empty() && buffer_stack.is_empty() {
@@ -1053,7 +1044,11 @@ impl FullModularImage {
         }
         for t in self.pending_transforms.iter().cloned() {
             if self.transform_steps[t].ready_for_final_render() {
-                self.transform_steps[t].set_squeeze_upsample(None);
+                // When downsampling skips squeeze residuals, render from the deepest average
+                // channel that still matches the requested resolution instead of reconstructing
+                // an extra squeeze level with zero residual data.
+                let upsample = self.compute_squeeze_upsample(t);
+                self.transform_steps[t].set_squeeze_upsample(upsample);
             }
             // If this will produce output, tell the caller.
             if let Some((g, c)) = self.transform_steps[t].output_info() {

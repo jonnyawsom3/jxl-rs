@@ -202,11 +202,10 @@ impl Frame {
         mut decoder_state: Box<DecoderState>,
         frame_counters: (usize, usize),
         buffer_recycler: Arc<BufferRecycler>,
-        pixel_format: &JxlPixelFormat,
     ) -> Result<Box<Self>> {
-        let direct_lf_output =
-            Self::can_direct_lf_output(&frame_header, &decoder_state, pixel_format);
-        let skip_output = Self::direct_lf_output_satisfied(&frame_header, &decoder_state);
+        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level > 0 {
+            decoder_state.lf_frame_was_rendered = false;
+        }
         let image_metadata = &decoder_state.file_header.image_metadata;
         let is_gray = !frame_header.do_ycbcr
             && !image_metadata.xyb_encoded
@@ -214,13 +213,12 @@ impl Frame {
         let color_channels = if is_gray { 1 } else { 3 };
         let size_blocks = frame_header.size_blocks();
         let lf_image = if frame_header.has_lf_frame() {
-            if !skip_output
-                && !decoder_state.lf_frames[frame_header.lf_level as usize]
-                    .as_ref()
-                    .is_some_and(|lf| {
-                        lf.iter()
-                            .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
-                    })
+            if !decoder_state.lf_frames[frame_header.lf_level as usize]
+                .as_ref()
+                .is_some_and(|lf| {
+                    lf.iter()
+                        .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
+                })
             {
                 return Err(Error::NoLfFrame(frame_header.lf_level));
             }
@@ -275,7 +273,7 @@ impl Frame {
             None
         };
 
-        let lf_frame_data = if frame_header.lf_level != 0 && !direct_lf_output && !skip_output {
+        let lf_frame_data = if frame_header.lf_level != 0 {
             Some(
                 (0..3)
                     .map(|_| Image::new(frame_header.size_upsampled()))
@@ -305,8 +303,6 @@ impl Frame {
             render_pipeline: None,
             reference_frame_data,
             lf_frame_data,
-            direct_lf_output,
-            skip_output,
             section0_render_up_to_date: false,
             lf_finalized: false,
             patches: Arc::new(SharedSnapshot::new(PatchesDictionary::new(
@@ -457,12 +453,11 @@ impl Frame {
                 None
             };
 
-            let effective_upsampling =
-                Self::effective_upsampling_div(&self.header, &self.decoder_state);
-            let rem_shift = Self::local_downsampling_shift(&self.header, &self.decoder_state)
-                .saturating_sub(effective_upsampling.ilog2() as usize);
-            let ds_shift = if Self::can_skip_downsampling_data(&self.header) {
-                rem_shift
+            let eff_up = Self::effective_upsampling_div(&self.header, &self.decoder_state);
+            let ds_shift = if Self::is_leaf_frame(&self.header) {
+                self.local_downsampling_shift()
+                    .saturating_sub(eff_up.ilog2() as usize)
+                    .min(6)
             } else {
                 0
             };
@@ -519,9 +514,6 @@ impl Frame {
         hf_meta_splitter: Option<&HfMetaSplitter>,
         need_hf_meta: bool,
     ) -> Result<()> {
-        if Frame::direct_lf_output_satisfied(header, decoder_state) {
-            return Ok(());
-        }
         debug!(section_size = br.total_bits_available());
         let r = header.lf_group_rect(group);
         let cr = Rect {
@@ -593,6 +585,14 @@ impl Frame {
         self.dirty_lf_groups.insert(group);
         let lf_global = self.lf_global.as_mut().unwrap();
         lf_global.modular_global.mark_final(1, group);
+    }
+
+    pub fn skip_lf_group(&mut self, group: usize) {
+        self.lf_global
+            .as_mut()
+            .unwrap()
+            .modular_global
+            .mark_skipped_final(1, group);
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -789,7 +789,7 @@ impl Frame {
 
         // Render VarDCT if we are decoding the last pass, or if we are requesting an eager
         // render.
-        let render_vardct = complete || force_render || self.max_needed_passes() == 0;
+        let render_vardct = complete || force_render;
 
         if render_vardct && !complete {
             assert!(self.allow_rendering_before_last_pass());
@@ -908,15 +908,7 @@ impl Frame {
         self.decode_and_render_varct_and_noise(group, passes, buffer_splitter, force_render)?;
 
         let lf_global = self.lf_global.as_ref().unwrap();
-        let max_passes = self.max_needed_passes();
-        let all_needed_passes_decoded = max_passes == 0
-            || passes
-                .last()
-                .is_some_and(|(pass, _)| pass + 1 >= max_passes);
-        let has_skipped_hf = lf_global.modular_global.has_skipped_hf_channels();
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
-            let complete = complete
-                || (!force_render && has_skipped_hf && all_needed_passes_decoded);
             self.set_modular_render_input(
                 chan,
                 group,

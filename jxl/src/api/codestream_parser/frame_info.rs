@@ -299,7 +299,6 @@ impl FrameInfo {
                 decoder_state,
                 self.frame_counters,
                 self.buffer_recycler.clone(),
-                pixel_format,
             )?;
 
             let num_groups = frame.header().num_groups();
@@ -392,13 +391,6 @@ impl FrameInfo {
             let s = self.sections.pop_front().unwrap();
             self.ready_section_data -= s.len;
 
-            let skip_output = self
-                .frame
-                .as_ref()
-                .is_some_and(|frame| frame.should_skip_output());
-            if skip_output {
-                continue;
-            }
             match s.section {
                 Section::LfGlobal => {
                     self.lf_global_section = Some(s);
@@ -410,14 +402,8 @@ impl FrameInfo {
                     self.lf_sections.push(s);
                 }
                 Section::Hf { group, pass } => {
-                    let keep = self.frame.as_ref().is_some_and(|frame| {
-                        !self.section_state.hf_groups_done
-                            && pass < frame.max_needed_passes()
-                    });
-                    if keep {
-                        self.hf_sections[group][pass] = Some(s);
-                        self.candidate_hf_sections.insert(group);
-                    }
+                    self.hf_sections[group][pass] = Some(s);
+                    self.candidate_hf_sections.insert(group);
                 }
             }
         }
@@ -527,24 +513,26 @@ impl FrameInfo {
         } else {
             frame.header.passes.num_passes as usize
         };
-        let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
-        let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
-        Frame::decode_lf_group(
-            &frame.header,
-            &frame.decoder_state,
-            frame.lf_global.as_ref().unwrap(),
-            0,
-            &mut br,
-            lf_splitter.as_ref(),
-            hf_meta_splitter.as_ref(),
-            max_passes > 0,
-        )?;
+        {
+            let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
+            let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
+            Frame::decode_lf_group(
+                &frame.header,
+                &frame.decoder_state,
+                frame.lf_global.as_ref().unwrap(),
+                0,
+                &mut br,
+                lf_splitter.as_ref(),
+                hf_meta_splitter.as_ref(),
+                max_passes > 0,
+            )?;
+        }
         frame.post_decode_lf_group(0);
         if max_passes > 0 {
             frame.decode_hf_global(&mut br)?;
         }
         frame.finalize_lf(parallel_runner)?;
-        let group_readers = if max_passes > 0 {
+        let readers = if max_passes > 0 {
             vec![(0, vec![(0, br)])]
         } else {
             vec![(0, vec![])]
@@ -552,7 +540,7 @@ impl FrameInfo {
         frame.decode_and_render_hf_groups(
             output_buffers,
             pixel_format,
-            group_readers,
+            readers,
             do_flush,
             output_profile,
             parallel_runner,
@@ -577,9 +565,6 @@ impl FrameInfo {
             .map(|x| x.len - self.ready_section_data);
 
         let frame = self.frame.as_mut().unwrap();
-        if frame.should_skip_output() || self.section_state.hf_groups_done {
-            return Ok(data_for_next_section);
-        }
         let frame_header = frame.header();
         if frame_header.num_groups() == 1 && frame_header.passes.num_passes == 1 {
             // Single-group special case.
@@ -611,26 +596,27 @@ impl FrameInfo {
 
         let max_passes = frame.max_needed_passes();
         let need_hf_meta = max_passes > 0;
-
-        // Prune LF groups outside the crop only when Frame confirms that their modular
-        // transforms cannot depend on data from other groups. Decode all remaining LF
-        // groups even when no HF pass is required: these groups contain the DC/LF image.
-        let mut skipped_lf_groups = 0;
-        let mut needed_lf_sections = Vec::with_capacity(self.lf_sections.len());
-        for lf_section in std::mem::take(&mut self.lf_sections) {
-            let Section::Lf { group } = lf_section.section else {
+        let mut skipped_lf_groups = Vec::new();
+        self.lf_sections.retain(|section| {
+            let Section::Lf { group } = section.section else {
                 unreachable!()
             };
             if frame.needed_lf_group(group) {
-                needed_lf_sections.push(lf_section);
+                true
             } else {
-                skipped_lf_groups += 1;
+                skipped_lf_groups.push(group);
+                false
             }
+        });
+        for group in skipped_lf_groups.iter().copied() {
+            frame.skip_lf_group(group);
         }
-        self.section_state.remaining_lf -= skipped_lf_groups;
-        self.lf_sections = needed_lf_sections;
+        self.section_state.remaining_lf = self
+            .section_state
+            .remaining_lf
+            .saturating_sub(skipped_lf_groups.len());
 
-        if !self.lf_sections.is_empty() {
+        {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
             let header = &frame.header;
@@ -658,78 +644,78 @@ impl FrameInfo {
                     Ok(())
                 },
             )?;
+        }
 
-            for lf_section in self.lf_sections.drain(..) {
-                let Section::Lf { group } = lf_section.section else {
-                    unreachable!()
-                };
-                frame.post_decode_lf_group(group);
-                self.section_state.remaining_lf -= 1;
-            }
+        let processed_lf = !self.lf_sections.is_empty();
+        for lf_section in self.lf_sections.drain(..) {
+            let Section::Lf { group } = lf_section.section else {
+                unreachable!()
+            };
+            frame.post_decode_lf_group(group);
+            self.section_state.remaining_lf -= 1;
         }
 
         if self.section_state.remaining_lf != 0 {
             return Ok(data_for_next_section);
         }
 
-        // LF data is required even when max_passes is zero, so finalize after all needed
-        // LF groups (or all groups that survived crop pruning) have been processed.
-        frame.finalize_lf(parallel_runner)?;
-
-        if max_passes > 0 {
-            if let Some(hf_global) = self.hf_global_section.take() {
-                frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
-                self.section_state.hf_global_done = true;
-            }
-        } else {
-            self.hf_global_section = None;
-            self.section_state.hf_global_done = true;
+        // The LF preview needs only the LF groups, so don't wait for HfGlobal.
+        if processed_lf {
+            frame.finalize_lf(parallel_runner)?;
         }
 
-        if max_passes == 0 {
-            if !self.section_state.hf_groups_done {
-                self.section_state.hf_groups_done = true;
-                let group_readers = (0..frame.header().num_groups())
-                    .filter(|&g| frame.needed_hf_group(g))
-                    .map(|g| (g, vec![]))
-                    .collect();
-                self.pixels_dirty |= frame.decode_and_render_hf_groups(
-                    &mut output_buffers,
-                    pixel_format,
-                    group_readers,
-                    false,
-                    output_profile,
-                    parallel_runner,
-                )?;
+        if let Some(hf_global) = self.hf_global_section.take() {
+            if max_passes > 0 {
+                frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
             }
-            return Ok(data_for_next_section);
+            self.section_state.hf_global_done = true;
         }
 
         if !self.section_state.hf_global_done {
             return Ok(data_for_next_section);
         }
+        if self.section_state.hf_groups_done {
+            return Ok(data_for_next_section);
+        }
 
-        // Groups outside the cropped output do not need HF data. Mark their pass
-        // counters complete, and discard any already-buffered sections.
-        for g in 0..self.hf_sections.len() {
-            if !frame.needed_hf_group(g) {
-                self.section_state.completed_passes[g] = max_passes as u8;
-                for section in &mut self.hf_sections[g] {
-                    *section = None;
-                }
-                self.candidate_hf_sections.remove(&g);
-            } else {
-                for section in self.hf_sections[g].iter_mut().skip(max_passes) {
+        if max_passes == 0 {
+            for group in self.candidate_hf_sections.drain() {
+                for section in self.hf_sections[group].iter_mut() {
                     *section = None;
                 }
             }
+            let readers: Vec<_> = (0..frame.header.num_groups())
+                .filter(|&group| frame.needed_hf_group(group))
+                .map(|group| (group, vec![]))
+                .collect();
+            self.pixels_dirty |= frame.decode_and_render_hf_groups(
+                &mut output_buffers,
+                pixel_format,
+                readers,
+                false,
+                output_profile,
+                parallel_runner,
+            )?;
+            self.section_state.hf_groups_done = true;
+            return Ok(data_for_next_section);
         }
 
+        for &g in &self.candidate_hf_sections {
+            if !frame.needed_hf_group(g) {
+                for grp in self.hf_sections[g].iter_mut() {
+                    *grp = None;
+                }
+            } else {
+                for p in max_passes..self.hf_sections[g].len() {
+                    self.hf_sections[g][p] = None;
+                }
+            }
+        }
         if frame.has_skipped_hf_channels() {
             let all_ready = (0..self.hf_sections.len()).all(|g| {
                 !frame.needed_hf_group(g)
                     || (self.section_state.completed_passes[g] as usize..max_passes)
-                        .all(|pass| self.hf_sections[g][pass].is_some())
+                        .all(|p| self.hf_sections[g][p].is_some())
             });
             if !all_ready {
                 return Ok(data_for_next_section);
@@ -740,9 +726,10 @@ impl FrameInfo {
         let mut processed_groups = vec![];
 
         let mut check_group = |g: usize| {
+            if !frame.needed_hf_group(g) {
+                return;
+            }
             let mut sections = vec![];
-            let needed = frame.needed_hf_group(g);
-            let mut advanced = false;
             for (pass, grp) in self.hf_sections[g]
                 .iter()
                 .enumerate()
@@ -753,15 +740,10 @@ impl FrameInfo {
                     break;
                 };
                 self.section_state.completed_passes[g] += 1;
-                advanced = true;
-                if needed && pass < max_passes {
-                    sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
-                }
+                sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
             }
             if !sections.is_empty() {
                 group_readers.push((g, sections));
-            }
-            if advanced {
                 processed_groups.push(g);
             }
         };
@@ -782,28 +764,27 @@ impl FrameInfo {
             self.candidate_hf_sections.clear();
         }
 
-        if !group_readers.is_empty() || !self.section_state.hf_groups_done {
-            self.pixels_dirty |= frame.decode_and_render_hf_groups(
-                &mut output_buffers,
-                pixel_format,
-                group_readers,
-                false,
-                output_profile,
-                parallel_runner,
-            )?;
-        }
+        self.pixels_dirty |= frame.decode_and_render_hf_groups(
+            &mut output_buffers,
+            pixel_format,
+            group_readers,
+            false,
+            output_profile,
+            parallel_runner,
+        )?;
 
         for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
                 self.hf_sections[g][i as usize] = None;
             }
+            for section in self.hf_sections[g].iter_mut().skip(max_passes) {
+                *section = None;
+            }
         }
-        if (0..self.hf_sections.len()).all(|g| {
+        self.section_state.hf_groups_done = (0..self.hf_sections.len()).all(|g| {
             !frame.needed_hf_group(g)
                 || self.section_state.completed_passes[g] as usize >= max_passes
-        }) {
-            self.section_state.hf_groups_done = true;
-        }
+        });
 
         Ok(data_for_next_section)
     }
@@ -815,9 +796,6 @@ impl FrameInfo {
         pixel_format: &JxlPixelFormat,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<()> {
-        if self.section_state.hf_groups_done {
-            return Ok(());
-        }
         let Some(frame) = self.frame.as_mut() else {
             return Ok(());
         };
