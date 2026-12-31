@@ -137,7 +137,7 @@ pub struct DecoderState {
     pub output_viewport: Rect,
     pub level5_limits: bool,
     pub sample_limit: Option<usize>,
-    // Whether the latest level 1 LF frame was fully rendered.
+    // Whether the latest LF frame was fully rendered.
     // If this is set to `true`, early flushing in the main frame
     // (before HF is available) will do nothing.
     pub lf_frame_was_rendered: bool,
@@ -381,6 +381,69 @@ pub struct Frame {
 }
 
 impl Frame {
+    fn downsampling_shift_for_current_frame(&self) -> usize {
+        let header = &self.header;
+        if header.can_be_referenced
+            || header.have_crop
+            || header.needs_blending()
+            || header.has_patches()
+            || header.has_splines()
+            || header.has_noise()
+        {
+            return 0;
+        }
+
+        let base_shift = header.lf_level as usize * 3;
+        let mut shift = (self.decoder_state.output_downsampling_shift as usize)
+            .saturating_sub(base_shift);
+
+        // When all channels are upsampled by the same factor, that operation can be
+        // accounted for by the output downsampling instead of being performed first.
+        if header.upsampling > 1
+            && shift >= header.upsampling.ilog2() as usize
+            && header
+                .ec_upsampling
+                .iter()
+                .all(|&upsampling| upsampling == header.upsampling)
+        {
+            shift -= header.upsampling.ilog2() as usize;
+        }
+
+        // Modular squeeze pyramids can extend beyond the VarDCT LF grid, so keep
+        // the full requested shift here. VarDCT pass selection is capped separately.
+        shift
+    }
+
+    pub fn max_needed_passes(&self) -> usize {
+        let num_passes = self.header.passes.num_passes as usize;
+        let ds_shift = self.downsampling_shift_for_current_frame();
+        if ds_shift == 0 {
+            return num_passes;
+        }
+
+        let modular_passes = (0..num_passes)
+            .rev()
+            .find(|&pass| {
+                self.lf_global
+                    .as_ref()
+                    .is_none_or(|lf_global| !lf_global.modular_global.hf_pass_is_empty(pass))
+            })
+            .map_or(0, |pass| pass + 1);
+
+        if self.header.encoding == Encoding::VarDCT {
+            let vardct_passes = if ds_shift >= 3 {
+                0
+            } else {
+                self.header
+                    .passes
+                    .num_passes_for_downsampling(1usize << ds_shift)
+            };
+            vardct_passes.max(modular_passes)
+        } else {
+            modular_passes
+        }
+    }
+
     pub fn toc(&self) -> &Toc {
         &self.toc
     }
@@ -412,7 +475,7 @@ impl Frame {
 
         let is_lower_bound = !self.header.is_visible()
             && !(self.header.frame_type == FrameType::LFFrame
-                && self.header.lf_level == 1
+                && self.header.lf_level > 0
                 && target == JxlProgressiveStatus::Pass8x);
 
         let max_toc_idx = if !self.header.is_visible() {

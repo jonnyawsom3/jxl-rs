@@ -15,7 +15,7 @@ use crate::image::DataTypeTag;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("Unsupported output downsampling shift {0}; expected a value from 0 to 3")]
+    #[error("Unsupported output downsampling shift {0}; expected a value from 0 to 6")]
     InvalidOutputDownsamplingShift(u8),
     #[error("Invalid crop region")]
     InvalidCropRegion,

@@ -203,7 +203,7 @@ impl Frame {
         frame_counters: (usize, usize),
         buffer_recycler: Arc<BufferRecycler>,
     ) -> Result<Box<Self>> {
-        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level == 1 {
+        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level > 0 {
             decoder_state.lf_frame_was_rendered = false;
         }
         let image_metadata = &decoder_state.file_header.image_metadata;
@@ -332,7 +332,7 @@ impl Frame {
 
         self.header.frame_type == FrameType::RegularFrame
             || (self.header.frame_type == FrameType::LFFrame
-                && self.header.lf_level == 1
+                && self.header.lf_level > 0
                 // TODO(veluca): this should probably be "there is no alpha".
                 && self.header.num_extra_channels == 0)
     }
@@ -453,6 +453,7 @@ impl Frame {
                 None
             };
 
+            let ds_shift = self.downsampling_shift_for_current_frame();
             let modular_global = FullModularImage::read(
                 &self.header,
                 &self.decoder_state.file_header.image_metadata,
@@ -462,6 +463,7 @@ impl Frame {
                 self.decoder_state.sample_limit,
                 self.decoder_state.modular_storage(),
                 self.decoder_state.level5_limits,
+                ds_shift,
             )?;
 
             // Ensure that, if we call this function again, we resume from just after
@@ -502,6 +504,7 @@ impl Frame {
         br: &mut BitReader,
         lf_splitter: Option<&LfImageSplitter>,
         hf_meta_splitter: Option<&HfMetaSplitter>,
+        need_hf_meta: bool,
     ) -> Result<()> {
         debug!(section_size = br.total_bits_available());
         let r = header.lf_group_rect(group);
@@ -545,7 +548,7 @@ impl Frame {
             br,
             None,
         )?;
-        if header.encoding == Encoding::VarDCT {
+        if header.encoding == Encoding::VarDCT && need_hf_meta {
             info!("decoding HF metadata with group id {}", group);
             let splitter_hf = hf_meta_splitter.as_ref().unwrap();
             let mut hf_views = HfMetaViews {
@@ -832,7 +835,10 @@ impl Frame {
         };
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
-        if self.group_status.channel_status[group][0] == DataStatus::Zero && render_vardct {
+        if (self.group_status.channel_status[group][0] == DataStatus::Zero
+            || self.max_needed_passes() == 0)
+            && render_vardct
+        {
             info!("Upsampling LF for group {group}");
             upsample_lf_group(
                 group,
@@ -883,7 +889,7 @@ impl Frame {
         force_render: bool,
     ) -> Result<()> {
         if passes.is_empty() {
-            assert!(force_render);
+            assert!(force_render || self.max_needed_passes() == 0);
         }
 
         self.decode_and_render_varct_and_noise(group, passes, buffer_splitter, force_render)?;
