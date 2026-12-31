@@ -707,16 +707,35 @@ impl Frame {
         buffer_recycler: Arc<crate::image::BufferRecycler>,
     ) -> Result<Box<T>> {
         let upsampling_shift = frame_header.upsampling.ilog2();
-        let needs_full_resolution_save = frame_header.needs_full_resolution_save();
-        let needs_full_resolution_blending =
-            frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
+        let selected_lf_output = decoder_state.output_downsampling_shift > 0
+            && frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level as usize
+                == decoder_state.output_downsampling_shift as usize / 3;
+        let requested_output_shift = if selected_lf_output {
+            decoder_state.output_downsampling_shift - 3 * frame_header.lf_level
+        } else {
+            decoder_state.output_downsampling_shift
+        };
+        // A selected LF frame is already the requested reference resolution (or
+        // is reduced by a directly selected Modular average channel). It is not
+        // saved as a full-resolution LF reference because finer frames are skipped.
+        let needs_full_resolution_save =
+            frame_header.needs_full_resolution_save() && !selected_lf_output;
+        let needs_full_resolution_blending = !selected_lf_output
+            && frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
 
-        // Holds how many downsampling levels are applied when the frame features are rendered.
-        let feature_rendering_shift = frame_header.feature_rendering_shift(
-            upsampling_shift,
-            decoder_state.output_downsampling_shift,
-            decoder_state.extra_channel_info(),
-        );
+        // LF frames normally need to be saved at their native resolution. The
+        // selected LF output is different: use its requested local resolution
+        // directly, without unsqueezing and downsampling it again.
+        let feature_rendering_shift = if selected_lf_output {
+            requested_output_shift.max(upsampling_shift)
+        } else {
+            frame_header.feature_rendering_shift(
+                upsampling_shift,
+                decoder_state.output_downsampling_shift,
+                decoder_state.extra_channel_info(),
+            )
+        };
         let can_render_features = feature_rendering_shift == upsampling_shift;
 
         // Skip restoration filters when rendering an exact native LF level: no HF
@@ -729,15 +748,6 @@ impl Frame {
                 == 3 * frame_header.lf_level as usize;
 
         // Skip output downsampling if the frame is saved before blending, and it is not visible.
-        let selected_lf_output = decoder_state.output_downsampling_shift > 0
-            && frame_header.frame_type == FrameType::LFFrame
-            && frame_header.lf_level as usize
-                == decoder_state.output_downsampling_shift as usize / 3;
-        let requested_output_shift = if selected_lf_output {
-            decoder_state.output_downsampling_shift - 3 * frame_header.lf_level
-        } else {
-            decoder_state.output_downsampling_shift
-        };
         let output_shift = if needs_full_resolution_save
             && !frame_header.is_visible()
             && !selected_lf_output
@@ -978,7 +988,7 @@ impl Frame {
 
         assert!(frame_header.lf_level == 0 || !frame_header.can_be_referenced);
 
-        if frame_header.lf_level != 0 {
+        if frame_header.lf_level != 0 && !selected_lf_output {
             for i in 0..3 {
                 pipeline = pipeline.add_save_stage(
                     &[i],
@@ -992,11 +1002,7 @@ impl Frame {
             }
 
             // Non-selected LF frames are only decoded to populate the reference LF slots.
-            // The selected LF frame also writes the requested output, after this native-resolution
-            // copy has been saved.
-            if !selected_lf_output {
-                return pipeline.build();
-            }
+            return pipeline.build();
         }
         if frame_header.can_be_referenced && frame_header.save_before_ct {
             for i in 0..num_channels {

@@ -273,7 +273,15 @@ impl Frame {
             None
         };
 
-        let lf_frame_data = if frame_header.lf_level != 0 {
+        // The matching LF frame is the output itself for reduced-resolution
+        // decoding. Finer LF frames are skipped by the codestream scanner, so its
+        // full-resolution reference image is not needed and must not force an
+        // unnecessary unsqueeze before the output pipeline.
+        let selected_lf_output = decoder_state.output_downsampling_shift > 0
+            && frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level as usize
+                == decoder_state.output_downsampling_shift as usize / 3;
+        let lf_frame_data = if frame_header.lf_level != 0 && !selected_lf_output {
             Some(
                 (0..3)
                     .map(|_| Image::new(frame_header.size_upsampled()))
@@ -799,11 +807,12 @@ impl Frame {
             return Ok(());
         }
 
-        let should_render_noise = self.header.needs_full_resolution_save()
-            || self
-                .header
-                .needs_full_resolution_blending(self.decoder_state.extra_channel_info())
-            || self.decoder_state.output_downsampling_shift == 0;
+        let should_render_noise = !self.is_selected_lf_output()
+            && (self.header.needs_full_resolution_save()
+                || self
+                    .header
+                    .needs_full_resolution_blending(self.decoder_state.extra_channel_info())
+                || self.decoder_state.output_downsampling_shift == 0);
 
         if self.header.has_noise() && should_render_noise && render_vardct {
             self.render_noise_for_group(group, complete, buffer_splitter)?;

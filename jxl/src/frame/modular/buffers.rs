@@ -371,8 +371,16 @@ impl ModularBuffer {
         if DISABLE_MODULAR_BUFFER_DEALLOCATION_FOR_DEBUG {
             return;
         }
-        let prev = self.remaining_final_uses.fetch_sub(1, Ordering::AcqRel);
-        assert_ne!(prev, 0);
+        // Progressive rendering can revisit buffers as sections become final.
+        // Ignore duplicate/stale notifications rather than underflowing the
+        // counter or releasing a buffer before its final users are done.
+        let Ok(prev) = self.remaining_final_uses.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |remaining| remaining.checked_sub(1),
+        ) else {
+            return;
+        };
         if prev == 1 {
             let tb = self.topbottom.try_write().unwrap().take();
             let lr = self.leftright.try_write().unwrap().take();

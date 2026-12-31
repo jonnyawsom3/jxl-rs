@@ -104,6 +104,13 @@ impl FullModularImage {
         &self,
         t: usize,
     ) -> Option<SqueezeUpsample> {
+        // make_grids() already selects the exact average channel for downsampled
+        // output and prunes squeeze transforms above that resolution. Do not
+        // dynamically switch the remaining transform to a different dependency
+        // graph during progressive rendering.
+        if self.squeeze_downsampling_shift > 0 {
+            return None;
+        }
         let chunk = &self.transform_steps[t];
         let (buf_in, buf_out) = match chunk.step {
             TransformStep::HSqueeze {
@@ -1161,6 +1168,82 @@ impl TransformDependency {
     }
 }
 
+fn deduplicate_dependencies(
+    dependencies: SmallVec<TransformDependency, 9>,
+) -> SmallVec<TransformDependency, 9> {
+    let mut unique = SmallVec::new();
+    for dep in dependencies {
+        if let Some(existing) = unique
+            .iter_mut()
+            .find(|existing| existing.buffer == dep.buffer && existing.grid == dep.grid)
+        {
+            // A data dependency takes precedence over an order-only dependency.
+            existing.order_only &= dep.order_only;
+        } else {
+            unique.push(dep);
+        }
+    }
+    unique
+}
+
+fn squeeze_regular_dependencies(
+    buf_in: [usize; 2],
+    buf_out: usize,
+    grid_pos: (usize, usize),
+    buffers: &[ModularBufferInfo],
+    vertical: bool,
+) -> SmallVec<TransformDependency, 9> {
+    let out_kind = buffers[buf_out].grid_kind;
+    let out_shape = buffers[buf_out].grid_shape;
+    let (x, y) = grid_pos;
+    let mut ans = SmallVec::new();
+
+    // The average and residual from the current position are both needed to
+    // reconstruct this squeeze level.
+    for input in buf_in {
+        let grid = buffers[input].get_grid_idx(out_kind, grid_pos);
+        ans.push(TransformDependency::new(input, grid));
+    }
+
+    // make_grids() records the 3x3 average-channel neighbourhood so either the
+    // regular inverse squeeze or the direct-average path can safely use borders.
+    let cur_grid = buffers[buf_in[0]].get_grid_idx(out_kind, grid_pos);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = x as isize + dx;
+            let ny = y as isize + dy;
+            if nx < 0 || nx >= out_shape.0 as isize || ny < 0 || ny >= out_shape.1 as isize {
+                continue;
+            }
+            let target_grid = buffers[buf_in[0]]
+                .get_grid_idx(out_kind, (nx as usize, ny as usize));
+            if target_grid != cur_grid {
+                ans.push(TransformDependency::new_order_only(buf_in[0], target_grid));
+            }
+        }
+    }
+
+    // Squeeze output borders are consumed by the previous output tile along the
+    // squeezed axis. Keep that dependency in sync with make_grids().
+    let previous = if vertical {
+        y.checked_sub(1).map(|py| (x, py))
+    } else {
+        x.checked_sub(1).map(|px| (px, y))
+    };
+    if let Some(pos) = previous
+        && pos.0 < out_shape.0
+        && pos.1 < out_shape.1
+    {
+        let grid = buffers[buf_out].get_grid_idx(out_kind, pos);
+        ans.push(TransformDependency::new_order_only(buf_out, grid));
+    }
+
+    deduplicate_dependencies(ans)
+}
+
 impl TransformStepChunk {
     // List of input buffers for this transform.
     // We use a stack-size-9 SmallVec because upsampling squeezes touch 9 buffers total (and that is the maximum for
@@ -1170,7 +1253,7 @@ impl TransformStepChunk {
         buffers: &[ModularBufferInfo],
         frame_header: &FrameHeader,
     ) -> SmallVec<TransformDependency, 9> {
-        match &self.step {
+        let dependencies = match &self.step {
             TransformStep::Rct {
                 buf_in, buf_out, ..
             } => {
@@ -1241,7 +1324,6 @@ impl TransformStepChunk {
                         }
                     }
                 }
-
                 ans
             }
             TransformStep::VSqueeze {
@@ -1254,57 +1336,46 @@ impl TransformStepChunk {
                 buf_out,
                 upsample,
             } => {
-                let info = SqueezeInfo::new(
-                    buffers,
-                    *buf_in,
-                    *buf_out,
-                    *upsample,
-                    self.grid_pos,
-                    frame_header,
-                    matches!(self.step, TransformStep::VSqueeze { .. }),
-                );
-                let mut ans = SmallVec::new();
-                match info {
-                    SqueezeInfo::Regular {
-                        in_avg,
-                        in_res,
-                        in_next_avg,
-                        out_prev,
-                        ..
-                    } => {
-                        ans.push(TransformDependency::new(in_avg.0, in_avg.1));
-                        ans.push(TransformDependency::new(in_res.0, in_res.1));
-                        if let Some(na) = in_next_avg {
-                            ans.push(TransformDependency::new_order_only(na.0, na.1));
+                let vertical = matches!(self.step, TransformStep::VSqueeze { .. });
+                if let Some(upsample) = upsample {
+                    let (xs, ys) = buffers[upsample.source_buf].grid_shape;
+                    let (gx, gy) = (upsample.source_grid % xs, upsample.source_grid / xs);
+                    let mut ans = SmallVec::new();
+                    ans.push(TransformDependency::new(
+                        upsample.source_buf,
+                        upsample.source_grid,
+                    ));
+                    for dy in -1..=1 {
+                        let ny = gy as isize + dy;
+                        if ny < 0 || ny >= ys as isize {
+                            continue;
                         }
-                        if let Some(op) = out_prev {
-                            ans.push(TransformDependency::new_order_only(op.0, op.1));
-                        }
-                    }
-                    SqueezeInfo::Upsample { upsample: u, .. } => {
-                        let (xs, ys) = buffers[u.source_buf].grid_shape;
-                        let (gx, gy) = (u.source_grid % xs, u.source_grid / xs);
-                        ans.push(TransformDependency::new(u.source_buf, u.source_grid));
-                        for dy in -1..=1 {
-                            let ny = gy as isize + dy;
-                            if ny < 0 || ny >= ys as isize {
+                        for dx in -1..=1 {
+                            let nx = gx as isize + dx;
+                            if nx < 0 || nx >= xs as isize || (dx == 0 && dy == 0) {
                                 continue;
                             }
-                            for dx in -1..=1 {
-                                let nx = gx as isize + dx;
-                                if nx < 0 || nx >= xs as isize || (dx == 0 && dy == 0) {
-                                    continue;
-                                }
-                                ans.push(TransformDependency::new_order_only(
-                                    u.source_buf,
-                                    ny as usize * xs + nx as usize,
-                                ));
-                            }
+                            ans.push(TransformDependency::new_order_only(
+                                upsample.source_buf,
+                                ny as usize * xs + nx as usize,
+                            ));
                         }
                     }
+                    ans
+                } else {
+                    squeeze_regular_dependencies(
+                        *buf_in,
+                        *buf_out,
+                        self.grid_pos,
+                        buffers,
+                        vertical,
+                    )
                 }
-                ans
             }
-        }
+        };
+
+        deduplicate_dependencies(dependencies)
     }
+
+
 }
