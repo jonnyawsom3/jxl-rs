@@ -314,35 +314,17 @@ impl Frame {
         )>;
 
         if self.header.frame_type == FrameType::RegularFrame {
-            if !self.header.has_lf_frame() {
-                // An ordinary VarDCT frame always has its own 1:8 LF image, even when
-                // the codestream does not contain a separate LFFrame.
-                if !use_native_lf {
-                    return Ok(false);
-                }
-                source_is_lf_image = true;
-                source = self.lf_image.as_ref().map(|img| {
-                    (
-                        img,
-                        own_lf_shift,
-                        self.header.group_dim(),
-                        std::array::from_fn(|c| self.header.hshift(c)),
-                        std::array::from_fn(|c| self.header.vshift(c)),
-                    )
-                });
+            let next_source = if self.header.has_lf_frame() {
+                self.select_lf_frame_source(self.header.lf_level as usize, output_shift)
             } else {
-                source = self.select_lf_frame_source(self.header.lf_level as usize, output_shift);
-            }
-        } else if self.header.frame_type == FrameType::LFFrame {
-            if self.header.has_lf_frame() && output_shift >= next_lf_shift {
-                // A deeper LF frame is useful only once its native grid is no coarser
-                // than the requested output. For VarDCT this is the current frame's
-                // own 1:8 LF grid; for Modular it is the next complete LF-frame grid.
-                source = self.select_lf_frame_source(self.header.lf_level as usize, output_shift);
+                None
+            };
+            if let Some(next_source) = next_source {
+                source = Some(next_source);
                 source_uses_next_lf_frame = true;
             } else if use_native_lf {
-                // No deeper frame is needed (or available), so use this VarDCT frame's
-                // own LF coefficients directly.
+                // Every VarDCT frame has its own 1:8 LF image. Use it whenever a
+                // secondary LF frame is absent or only available at a coarser grid.
                 source_is_lf_image = true;
                 source = self.lf_image.as_ref().map(|img| {
                     (
@@ -354,12 +336,39 @@ impl Frame {
                     )
                 });
             } else {
-                // Modular LF frames have no separate VarDCT LF image. Their complete
-                // native frame grid is the source; it is already reduced by lf_level.
-                source = self
-                    .lf_frame_data
-                    .as_ref()
-                    .map(|img| (img, frame_shift, 0, [0; 3], [0; 3]));
+                return Ok(false);
+            }
+        } else if self.header.frame_type == FrameType::LFFrame {
+            let next_source = if self.header.has_lf_frame() && output_shift >= next_lf_shift {
+                self.select_lf_frame_source(self.header.lf_level as usize, output_shift)
+            } else {
+                None
+            };
+            if let Some(next_source) = next_source {
+                // Prefer the deeper LF frame only when its native grid is fine enough
+                // for this request. Otherwise continue with this frame's own data.
+                source = Some(next_source);
+                source_uses_next_lf_frame = true;
+            } else if use_native_lf {
+                // A VarDCT LF frame always has its own 1:8 LF image. It is the native
+                // output for this frame when no usable deeper LF frame exists.
+                source_is_lf_image = true;
+                source = self.lf_image.as_ref().map(|img| {
+                    (
+                        img,
+                        own_lf_shift,
+                        self.header.group_dim(),
+                        std::array::from_fn(|c| self.header.hshift(c)),
+                        std::array::from_fn(|c| self.header.vshift(c)),
+                    )
+                });
+            } else {
+                // Modular LF frames have no separate VarDCT LF image. VarDCT frames
+                // also use this path when HF passes are required. The stored shift
+                // records any direct output downsampling already applied by the pipeline.
+                source = self.lf_frame_data.as_ref().map(|img| {
+                    (img, self.lf_frame_data_source_shift, 0, [0; 3], [0; 3])
+                });
             }
         } else {
             return Ok(false);
@@ -432,11 +441,18 @@ impl Frame {
 
         let rendered = regions.iter().any(|r| r.size.0 != 0 && r.size.1 != 0);
         let max_needed_passes = self.max_needed_passes();
-        let required_passes_complete = max_needed_passes == 0
-            || ((0..max_needed_passes).all(|pass| {
-                self.group_status.remaining_groups_per_pass[pass] == 0
-            }) && (self.header.encoding != Encoding::VarDCT
-                || self.group_status.incomplete_groups == 0));
+        let required_pass_groups_complete = (0..max_needed_passes).all(|pass| {
+            self.group_status.remaining_groups_per_pass[pass] == 0
+        });
+        // A VarDCT LF image is complete once its LF groups are finalized when no HF
+        // pass is needed. A modular LF frame, however, stores its image in the modular
+        // channel/squeeze graph itself, so all output groups must be complete even when
+        // no later modular pass is required.
+        let image_groups_complete = (self.header.encoding == Encoding::VarDCT
+            && max_needed_passes == 0)
+            || self.group_status.incomplete_groups == 0;
+        let required_passes_complete =
+            required_pass_groups_complete && image_groups_complete;
         self.decoder_state.lf_preview_is_final =
             rendered && source_shift <= output_shift && required_passes_complete;
         self.decoder_state.lf_frame_was_rendered = self.decoder_state.lf_preview_is_final;

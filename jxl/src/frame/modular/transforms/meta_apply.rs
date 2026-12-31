@@ -3,6 +3,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+use std::collections::HashSet;
+
 use num_traits::FromPrimitive;
 
 use super::{RctOp, RctPermutation};
@@ -20,6 +22,233 @@ use crate::image::Rect;
 use crate::util::ShiftRightCeil;
 use crate::util::sync::atomic::AtomicUsize;
 use crate::util::tracing_wrappers::*;
+
+fn step_io(step: &TransformStep) -> (Vec<usize>, Vec<usize>) {
+    match step {
+        TransformStep::Rct { buf_in, buf_out, .. } => {
+            (buf_in.to_vec(), buf_out.to_vec())
+        }
+        TransformStep::Palette {
+            buf_in,
+            buf_pal,
+            buf_out,
+            ..
+        } => (vec![*buf_in, *buf_pal], buf_out.clone()),
+        TransformStep::HSqueeze { buf_in, buf_out, .. }
+        | TransformStep::VSqueeze { buf_in, buf_out, .. } => {
+            (buf_in.to_vec(), vec![*buf_out])
+        }
+        TransformStep::Output { .. } => unreachable!(),
+    }
+}
+
+fn resolve_alias(mut buffer: usize, aliases: &[Option<usize>]) -> usize {
+    while let Some(next) = aliases[buffer] {
+        buffer = next;
+    }
+    buffer
+}
+
+fn squeeze_residual_is_averaged_out(
+    residual_shift: Option<(usize, usize)>,
+    origin_shift: Option<(usize, usize)>,
+    horizontal: bool,
+    ds_shift: usize,
+) -> bool {
+    let axis_shift = |shift: (usize, usize)| if horizontal { shift.0 } else { shift.1 };
+    residual_shift.zip(origin_shift).is_some_and(|(residual, origin)| {
+        axis_shift(residual) <= axis_shift(origin) + ds_shift
+    })
+}
+
+fn remap_step(step: &mut TransformStep, aliases: &[Option<usize>]) {
+    let remap = |buffer: &mut usize| *buffer = resolve_alias(*buffer, aliases);
+    match step {
+        TransformStep::Rct { buf_in, buf_out, .. } => {
+            for buffer in buf_in.iter_mut().chain(buf_out.iter_mut()) {
+                remap(buffer);
+            }
+        }
+        TransformStep::Palette {
+            buf_in,
+            buf_pal,
+            buf_out,
+            ..
+        } => {
+            remap(buf_in);
+            remap(buf_pal);
+            for buffer in buf_out {
+                remap(buffer);
+            }
+        }
+        TransformStep::HSqueeze { buf_in, buf_out, .. }
+        | TransformStep::VSqueeze { buf_in, buf_out, .. } => {
+            for buffer in buf_in {
+                remap(buffer);
+            }
+            remap(buf_out);
+        }
+        TransformStep::Output { .. } => unreachable!(),
+    }
+}
+
+fn update_output_info(buffer_info: &mut [ModularBufferInfo], step: &TransformStep) {
+    match step {
+        TransformStep::Rct { buf_in, buf_out, .. } => {
+            for (&input, &output) in buf_in.iter().zip(buf_out) {
+                let input_info = buffer_info[input].info;
+                let output_info = &mut buffer_info[output].info;
+                output_info.size = input_info.size;
+                output_info.shift = input_info.shift;
+                output_info.origin_shift = input_info.origin_shift;
+            }
+        }
+        TransformStep::Palette {
+            buf_in, buf_out, ..
+        } => {
+            let input_info = buffer_info[*buf_in].info;
+            for &output in buf_out {
+                let output_info = &mut buffer_info[output].info;
+                output_info.size = input_info.size;
+                output_info.shift = input_info.shift;
+                output_info.origin_shift = input_info.origin_shift;
+            }
+        }
+        TransformStep::HSqueeze {
+            buf_in, buf_out, ..
+        }
+        | TransformStep::VSqueeze {
+            buf_in, buf_out, ..
+        } => {
+            let avg = buffer_info[buf_in[0]].info;
+            let residual = buffer_info[buf_in[1]].info;
+            let horizontal = matches!(step, TransformStep::HSqueeze { .. });
+            let output = &mut buffer_info[*buf_out].info;
+            output.shift = avg.shift.map(|(x, y)| {
+                if horizontal {
+                    (x.saturating_sub(1), y)
+                } else {
+                    (x, y.saturating_sub(1))
+                }
+            });
+            output.size = if horizontal {
+                (avg.size.0 + residual.size.0, avg.size.1)
+            } else {
+                (avg.size.0, avg.size.1 + residual.size.1)
+            };
+            output.origin_shift = avg.origin_shift;
+        }
+        TransformStep::Output { .. } => unreachable!(),
+    }
+}
+
+/// Replaces inverse squeeze steps that cannot affect the requested output with their
+/// average-channel input. The residual is still retained if another required transform
+/// consumes it. This is a dependency-graph operation, rather than a blanket rule based
+/// only on the residual's position in the coded channel list.
+fn prune_squeeze_dependencies(
+    buffer_info: &mut [ModularBufferInfo],
+    transform_steps: Vec<TransformStep>,
+    ds_shift: usize,
+) -> (Vec<TransformStep>, HashSet<usize>) {
+    let mut needed: HashSet<usize> = buffer_info
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, info)| info.info.output_channel_idx.map(|_| idx))
+        .collect();
+    let mut aliases = vec![None; buffer_info.len()];
+    let mut keep_step = vec![false; transform_steps.len()];
+
+    // Transform metadata is stored in forward order: each step's output is consumed
+    // by the next step, and the final image buffers are the first outputs in this list.
+    for (step_idx, step) in transform_steps.iter().enumerate() {
+        let (_, outputs) = step_io(step);
+        if !outputs
+            .iter()
+            .any(|&buffer| needed.contains(&resolve_alias(buffer, &aliases)))
+        {
+            continue;
+        }
+
+        match step {
+            TransformStep::HSqueeze {
+                buf_in, buf_out, ..
+            }
+            | TransformStep::VSqueeze {
+                buf_in, buf_out, ..
+            } => {
+                let horizontal = matches!(step, TransformStep::HSqueeze { .. });
+                let residual_info = buffer_info[buf_in[1]].info;
+                let output_info = buffer_info[*buf_out].info;
+                let is_averaged_out = squeeze_residual_is_averaged_out(
+                    residual_info.shift,
+                    output_info.origin_shift,
+                    horizontal,
+                    ds_shift,
+                );
+                let output_is_palette_input = output_info.followed_by_palette;
+
+                if is_averaged_out && !output_is_palette_input {
+                    let output = resolve_alias(*buf_out, &aliases);
+                    let average = resolve_alias(buf_in[0], &aliases);
+                    if output != average {
+                        aliases[output] = Some(average);
+                        needed.remove(&output);
+                        needed.insert(average);
+                    }
+                } else {
+                    keep_step[step_idx] = true;
+                    needed.insert(resolve_alias(buf_in[0], &aliases));
+                    needed.insert(resolve_alias(buf_in[1], &aliases));
+                }
+            }
+            TransformStep::Rct { buf_in, .. } => {
+                keep_step[step_idx] = true;
+                needed.extend(buf_in.iter().map(|&buffer| resolve_alias(buffer, &aliases)));
+            }
+            TransformStep::Palette { .. } => {
+                // Palette dependencies include predictor history and palette metadata.
+                // The caller conservatively disables this pruning for palette streams.
+                keep_step[step_idx] = true;
+                let (inputs, _) = step_io(step);
+                needed.extend(inputs.into_iter().map(|buffer| resolve_alias(buffer, &aliases)));
+            }
+            TransformStep::Output { .. } => unreachable!(),
+        }
+    }
+
+    let output_channels: Vec<_> = buffer_info
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, info)| info.info.output_channel_idx.map(|channel| (idx, channel)))
+        .collect();
+    for (buffer, _) in &output_channels {
+        buffer_info[*buffer].info.output_channel_idx = None;
+    }
+    for (buffer, channel) in output_channels {
+        let output = resolve_alias(buffer, &aliases);
+        buffer_info[output].info.output_channel_idx = Some(channel);
+    }
+
+    let mut retained_steps = Vec::new();
+    for (step_idx, mut step) in transform_steps.into_iter().enumerate() {
+        if keep_step[step_idx] {
+            remap_step(&mut step, &aliases);
+            retained_steps.push(step);
+        }
+    }
+    // Inverse-transform inputs are outputs of later metadata steps. Propagate their
+    // dimensions from the innermost transform outwards.
+    for step in retained_steps.iter().rev() {
+        update_output_info(buffer_info, step);
+    }
+
+    let needed = needed
+        .into_iter()
+        .map(|buffer| resolve_alias(buffer, &aliases))
+        .collect();
+    (retained_steps, needed)
+}
 
 #[instrument(level = "trace", err)]
 fn check_equal_channels(
@@ -133,6 +362,7 @@ pub(super) fn meta_apply_single_transform(
                     let new_0 = ChannelInfo {
                         output_channel_idx: None,
                         shift: new_shift,
+                        origin_shift: chan.origin_shift,
                         size: new_size_0,
                         bit_depth: chan.bit_depth,
                         followed_by_palette: chan.followed_by_palette,
@@ -144,6 +374,7 @@ pub(super) fn meta_apply_single_transform(
                     let new_1 = ChannelInfo {
                         output_channel_idx: None,
                         shift: new_shift,
+                        origin_shift: chan.origin_shift,
                         size: new_size_1,
                         bit_depth: chan.bit_depth,
                         followed_by_palette: chan.followed_by_palette,
@@ -205,6 +436,7 @@ pub(super) fn meta_apply_single_transform(
             let pchan_info = ChannelInfo {
                 output_channel_idx: None,
                 shift: None,
+                origin_shift: None,
                 size: (num_colors + num_deltas, num_channels),
                 bit_depth,
                 followed_by_palette: false,
@@ -255,7 +487,8 @@ pub fn meta_apply_transforms(
     max_palette_samples: usize,
     storage: ModularStorage,
     level5_limits: bool,
-) -> Result<(Vec<ModularBufferInfo>, Vec<TransformStep>)> {
+    ds_shift: usize,
+) -> Result<(Vec<ModularBufferInfo>, Vec<TransformStep>, Option<HashSet<usize>>)> {
     let max_transforms = max_modular_transforms(level5_limits);
     if header.transforms.len() > max_transforms {
         return Err(Error::level_limit(
@@ -336,6 +569,17 @@ pub fn meta_apply_transforms(
 
     // All the channels left over at the end of applying transforms are the channels that are
     // actually coded.
+    let needed_buffers = if ds_shift > 0
+        && header.transforms.iter().any(|transform| transform.id == TransformId::Squeeze)
+        && !header.transforms.iter().any(|transform| transform.id == TransformId::Palette)
+    {
+        let (steps, needed) = prune_squeeze_dependencies(&mut buffer_info, transform_steps, ds_shift);
+        transform_steps = steps;
+        Some(needed)
+    } else {
+        None
+    };
+
     for (chid, chan) in channels.iter().enumerate() {
         buffer_info[chan.0].coded_channel_id = chid as isize;
     }
@@ -345,7 +589,7 @@ pub fn meta_apply_transforms(
         trace!("Transform step {i}: {transform:?}");
     }
 
-    Ok((buffer_info, transform_steps))
+    Ok((buffer_info, transform_steps, needed_buffers))
 }
 
 #[instrument(level = "trace", skip_all, ret, err)]
@@ -799,4 +1043,42 @@ pub fn make_grids(
     trace!(?grid_transform_steps, ?buffer_info);
 
     Ok(grid_transform_steps)
+}
+
+#[cfg(test)]
+mod squeeze_skip_tests {
+    use super::squeeze_residual_is_averaged_out;
+
+    #[test]
+    fn squeeze_skip_uses_the_split_axis_and_original_channel_grid() {
+        // A 4:2:0 channel starts one sample-grid level coarser than luma.
+        // Its first horizontal squeeze residual is therefore at shift 2.
+        assert!(squeeze_residual_is_averaged_out(
+            Some((2, 3)),
+            Some((1, 1)),
+            true,
+            1,
+        ));
+        // The vertical decision must use the vertical shift, not min(h, v).
+        assert!(squeeze_residual_is_averaged_out(
+            Some((3, 2)),
+            Some((1, 1)),
+            false,
+            1,
+        ));
+        // At the unshifted grid, that same chroma residual is still required.
+        assert!(!squeeze_residual_is_averaged_out(
+            Some((2, 1)),
+            Some((1, 1)),
+            true,
+            0,
+        ));
+        // A deeper residual must remain when the requested output has not reached it.
+        assert!(!squeeze_residual_is_averaged_out(
+            Some((3, 1)),
+            Some((1, 1)),
+            true,
+            1,
+        ));
+    }
 }

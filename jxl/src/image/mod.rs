@@ -18,7 +18,7 @@ mod typed;
 
 pub(crate) use data_type::SignedSample;
 pub use data_type::{DataTypeTag, ImageDataType};
-pub(crate) use downsample::{align_origin, box_average};
+pub(crate) use downsample::{align_origin, box_average, box_average_2d};
 pub use output_buffer::{JxlOutputBuffer, JxlOutputTransform};
 pub use raw::{OwnedRawImage, RawImageRect, RawImageRectMut};
 pub use rect::Rect;

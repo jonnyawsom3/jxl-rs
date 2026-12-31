@@ -24,7 +24,7 @@ use crate::headers::Orientation;
 use crate::headers::color_encoding::ColorSpace;
 use crate::headers::extra_channels::ExtraChannel;
 use crate::headers::frame_header::{BlendingMode, Encoding, FrameHeader, FrameType};
-use crate::image::{DataTypeTag, Image, ImageDataType, OwnedRawImage, Rect, box_average};
+use crate::image::{DataTypeTag, Image, ImageDataType, OwnedRawImage, Rect, box_average, box_average_2d};
 #[cfg(test)]
 use crate::render::SimpleRenderPipeline;
 use crate::render::buffer_splitter::BufferSplitter;
@@ -123,18 +123,19 @@ impl Frame {
         // If initial inputs don't match expected shift level, they are downsampled before being
         // fed into the pipeline, in order to handle this dynamicity.
         let expected_shift = self.expected_input_shift(channel);
-        let additional_shift = match (
+        let additional_shift = (
             expected_shift.0.checked_sub(decoded_shift.0),
             expected_shift.1.checked_sub(decoded_shift.1),
-        ) {
-            (Some(x), Some(y)) if x == y => x,
+        );
+        let additional_shift = match additional_shift {
+            (Some(x), Some(y)) => (x, y),
             _ => panic!(
                 "Cannot downsample decoded input shift {decoded_shift:?} \
                 to expected shift {expected_shift:?}"
             ),
         };
 
-        if additional_shift != 0 {
+        if additional_shift != (0, 0) {
             let size = self.header.size_upsampled();
             let group_shift = self.header.log_group_dim() + self.header.upsampling.ilog2() as usize;
             let group_dim = 1 << group_shift;
@@ -169,8 +170,8 @@ impl Frame {
                 })
                 .into_raw();
             let output_size = (
-                valid_size.0.shrc(additional_shift),
-                valid_size.1.shrc(additional_shift),
+                valid_size.0.shrc(additional_shift.0),
+                valid_size.1.shrc(additional_shift.1),
             );
             let mut output = destination
                 .get_rect_mut(Rect {
@@ -179,18 +180,34 @@ impl Frame {
                 })
                 .into_raw();
             for y in 0..output_size.1 {
-                let rows: SmallVec<_, 8> = ((y << additional_shift)
-                    ..((y + 1) << additional_shift).min(valid_size.1))
+                let rows: SmallVec<_, 8> = ((y << additional_shift.1)
+                    ..((y + 1) << additional_shift.1).min(valid_size.1))
                     .map(|y| source.row(y))
                     .collect();
-                box_average(
-                    T::DATA_TYPE_ID,
-                    &rows,
-                    additional_shift,
-                    None,
-                    false,
-                    output.row(y),
-                );
+                if additional_shift.0 == additional_shift.1 {
+                    if additional_shift.0 == 0 {
+                        output.row(y).copy_from_slice(rows[0]);
+                    } else {
+                        box_average(
+                            T::DATA_TYPE_ID,
+                            &rows,
+                            additional_shift.0,
+                            None,
+                            false,
+                            output.row(y),
+                        );
+                    }
+                } else {
+                    box_average_2d(
+                        T::DATA_TYPE_ID,
+                        &rows,
+                        additional_shift.0,
+                        additional_shift.1,
+                        None,
+                        false,
+                        output.row(y),
+                    );
+                }
             }
             self.buffer_recycler.recycle_buffer(image);
             image = destination;
@@ -687,22 +704,57 @@ impl Frame {
         let needs_full_resolution_blending =
             frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
 
+        // LF frames can be saved directly on the requested lower-resolution grid.
+        // Modular squeeze averages already contain the coarse samples; VarDCT still
+        // reconstructs only the HF passes required for that grid before saving it.
+        let lf_frame_shift = frame_header.lf_level as u32 * 3;
+        let lf_frame_ds_shift = decoder_state
+            .output_downsampling_shift
+            .saturating_sub(lf_frame_shift);
+        let direct_lf_frame = frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level > 0
+            && !frame_header.is_visible()
+            && lf_frame_ds_shift > 0
+            && frame_header.upsampling == 1
+            && frame_header.num_extra_channels == 0
+            && !frame_header.needs_blending()
+            && !frame_header.needs_extend(decoder_state.file_header.codestream_image_size())
+            && !frame_header.has_patches()
+            && !frame_header.has_splines()
+            && !frame_header.has_noise()
+            && !frame_header.can_be_referenced
+            && decoder_state.file_header.image_metadata.xyb_encoded
+            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty();
+
         // Holds how many downsampling levels are applied when the frame features are rendered.
-        let feature_rendering_shift = frame_header.feature_rendering_shift(
-            upsampling_shift,
-            decoder_state.output_downsampling_shift,
-            decoder_state.extra_channel_info(),
-        );
+        let feature_rendering_shift = if direct_lf_frame {
+            upsampling_shift + lf_frame_ds_shift
+        } else {
+            frame_header.feature_rendering_shift(
+                upsampling_shift,
+                decoder_state.output_downsampling_shift,
+                decoder_state.extra_channel_info(),
+            )
+        };
         let can_render_features = feature_rendering_shift == upsampling_shift;
 
-        // Skip output downsampling if the frame is saved before blending, and it is not visible.
+        // LF frame references normally need a full-resolution save. When a supported LF frame
+        // is decoded directly at the requested output grid, preserve that grid instead.
         let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
-            0
+            if direct_lf_frame {
+                lf_frame_ds_shift
+            } else {
+                0
+            }
         } else {
             decoder_state.output_downsampling_shift
         };
         let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
-            0
+            if direct_lf_frame {
+                output_shift
+            } else {
+                0
+            }
         } else {
             output_shift
         };

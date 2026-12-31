@@ -383,6 +383,8 @@ pub struct Frame {
     render_pipeline: Option<Box<crate::render::LowMemoryRenderPipeline>>,
     reference_frame_data: Option<Vec<Image<f32>>>,
     lf_frame_data: Option<[Image<f32>; 3]>,
+    // Absolute downsampling shift of lf_frame_data relative to the codestream image.
+    lf_frame_data_source_shift: usize,
     section0_render_up_to_date: bool,
     /// All LF groups are decoded and `finalize_lf` has run, so the LF can be rendered.
     lf_finalized: bool,
@@ -413,6 +415,20 @@ impl Frame {
             || header.has_patches()
             || header.has_splines()
             || header.has_noise()
+        {
+            return 0;
+        }
+        // LF-frame downsampling is only supported when its saved representation can
+        // also be used directly by the progressive LF preview. Otherwise retain the
+        // native frame grid for frames that may supply LF coefficients to a parent.
+        if header.frame_type == FrameType::LFFrame
+            && header.lf_level > 0
+            && (header.is_visible()
+                || header.upsampling != 1
+                || header.num_extra_channels != 0
+                || header.needs_extend(self.decoder_state.file_header.codestream_image_size())
+                || !self.decoder_state.file_header.image_metadata.xyb_encoded
+                || !self.decoder_state.file_header.image_metadata.extra_channel_info.is_empty())
         {
             return 0;
         }
@@ -683,7 +699,8 @@ impl Frame {
                 self.decoder_state.lf_frame_group_dim[slot] = self.header.group_dim();
             } else {
                 self.decoder_state.lf_frames[slot] = self.lf_frame_data;
-                self.decoder_state.lf_frame_source_shifts[slot] = (3 * self.header.lf_level) as u8;
+                self.decoder_state.lf_frame_source_shifts[slot] =
+                    self.lf_frame_data_source_shift as u8;
                 self.decoder_state.lf_frame_is_lf_image[slot] = false;
                 self.decoder_state.lf_frame_hshift[slot] = [0; 3];
                 self.decoder_state.lf_frame_vshift[slot] = [0; 3];

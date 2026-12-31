@@ -81,6 +81,7 @@ impl ModularChannel {
             output_channel_idx: None,
             size: self.size(storage),
             shift: self.shift,
+            origin_shift: self.shift,
             bit_depth: self.bit_depth,
             followed_by_palette: false,
         }

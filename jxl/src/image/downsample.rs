@@ -22,12 +22,33 @@ pub(crate) fn box_average(
     alpha_clamp: bool,
     dst_row: &mut [u8],
 ) {
+    assert!((1..=6).contains(&shift));
+    box_average_2d(
+        data_type,
+        src_rows,
+        shift,
+        shift,
+        alpha,
+        alpha_clamp,
+        dst_row,
+    );
+}
+
+pub(crate) fn box_average_2d(
+    data_type: DataTypeTag,
+    src_rows: &[&[u8]],
+    shift_x: usize,
+    shift_y: usize,
+    alpha: Option<&[&[u8]]>,
+    alpha_clamp: bool,
+    dst_row: &mut [u8],
+) {
     assert!(matches!(
         data_type,
         DataTypeTag::F32 | DataTypeTag::I32 | DataTypeTag::I16 | DataTypeTag::F64
     ));
-    assert!((1..=6).contains(&shift));
-    assert!(src_rows.len() <= (1 << shift));
+    assert!(shift_x <= 6 && shift_y <= 6 && (shift_x != 0 || shift_y != 0));
+    assert!(src_rows.len() <= (1 << shift_y));
     let src_width = src_rows[0].len() / data_type.size();
     let dst_width = dst_row.len() / data_type.size();
 
@@ -59,7 +80,7 @@ pub(crate) fn box_average(
         let alpha_row = alpha.map(|alpha| convert_to_f32(data_type, alpha[y], alpha_scratch));
         box_average_acc_f32(
             src_row,
-            shift,
+            shift_x,
             alpha_row,
             alpha_clamp,
             sum_scratch,
@@ -101,7 +122,7 @@ pub(crate) fn box_average(
 
 fn box_average_acc_f32(
     src_row: &[f32],
-    shift: usize,
+    shift_x: usize,
     alpha_row: Option<&[f32]>,
     alpha_clamp: bool,
     sum_row: &mut [f32],
@@ -118,9 +139,9 @@ fn box_average_acc_f32(
     }
 
     // TODO(tirr-c): Optimize this loop.
-    let src_chunks = src_row.chunks(1 << shift);
+    let src_chunks = src_row.chunks(1 << shift_x);
     if let Some(alpha_row) = alpha_row {
-        let alpha_chunks = alpha_row.chunks(1 << shift);
+        let alpha_chunks = alpha_row.chunks(1 << shift_x);
         let it = sum_row
             .iter_mut()
             .zip(weight_row)

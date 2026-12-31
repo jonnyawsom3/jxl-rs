@@ -51,6 +51,9 @@ struct ChannelInfo {
     // width, height
     size: (usize, usize),
     shift: Option<(usize, usize)>, // None for meta-channels
+    // The channel grid before any Squeeze transforms. This preserves the chroma
+    // sampling baseline when deciding whether a squeeze residual is averaged out.
+    origin_shift: Option<(usize, usize)>,
     bit_depth: BitDepth,
     followed_by_palette: bool,
 }
@@ -341,6 +344,7 @@ impl FullModularImage {
                 output_channel_idx: Some(c),
                 size: (size.0.div_ceil(1 << shift.0), size.1.div_ceil(1 << shift.1)),
                 shift: Some(shift),
+                origin_shift: Some(shift),
                 bit_depth: image_metadata.bit_depth,
                 followed_by_palette: false,
             });
@@ -362,6 +366,7 @@ impl FullModularImage {
                 output_channel_idx: Some(3 + idx),
                 size,
                 shift: Some((shift, shift)),
+                origin_shift: Some((shift, shift)),
                 bit_depth: image_metadata.bit_depth,
                 followed_by_palette: false,
             });
@@ -417,13 +422,15 @@ impl FullModularImage {
 
         let max_palette_samples = sample_limit.unwrap_or(usize::MAX);
 
-        let (mut buffer_info, transform_steps) = transforms::meta_apply::meta_apply_transforms(
-            &channels,
-            &header,
-            max_palette_samples,
-            storage,
-            level5_limits,
-        )?;
+        let (mut buffer_info, transform_steps, needed_buffers) =
+            transforms::meta_apply::meta_apply_transforms(
+                &channels,
+                &header,
+                max_palette_samples,
+                storage,
+                level5_limits,
+                ds_shift,
+            )?;
 
         // Assign each (channel, group) pair present in the bitstream to the section in which it
         // will be decoded.
@@ -566,59 +573,28 @@ impl FullModularImage {
 
         let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
 
-        let mut section_read_counts: Vec<usize> =
-            section_buffer_indices.iter().map(Vec::len).collect();
         let mut section_read_masks: Vec<Vec<bool>> = section_buffer_indices
             .iter()
-            .map(|indices| vec![true; indices.len()])
+            .map(|indices| {
+                indices
+                    .iter()
+                    .map(|&buffer| {
+                        needed_buffers.as_ref().is_none_or(|needed| {
+                            needed.contains(&buffer) || buffer_info[buffer].info.is_meta()
+                        })
+                    })
+                    .collect()
+            })
             .collect();
+        let mut section_read_counts: Vec<usize> =
+            section_read_masks.iter().map(Vec::len).collect();
         let mut has_skipped_modular_channels = false;
-        if can_do_partial_render && ds_shift > 0 {
-            let mut skippable_residual = vec![false; buffer_info.len()];
-            for ts in &transform_steps {
-                let (residual, output, horizontal) = match &ts.step {
-                    transforms::step::TransformStep::HSqueeze {
-                        buf_in, buf_out, ..
-                    } => (buf_in[1], *buf_out, true),
-                    transforms::step::TransformStep::VSqueeze {
-                        buf_in, buf_out, ..
-                    } => (buf_in[1], *buf_out, false),
-                    _ => continue,
-                };
-                let is_averaged_out_at_output_resolution = buffer_info[residual]
-                    .info
-                    .shift
-                    .is_some_and(|(sx, sy)| (if horizontal { sx } else { sy }) <= ds_shift);
-                if buffer_info[residual].coded_channel_id >= 0
-                    && !buffer_info[output].info.followed_by_palette
-                    && is_averaged_out_at_output_resolution
-                {
-                    skippable_residual[residual] = true;
-                }
-            }
-
-            // GlobalModular (G.1.3), ModularLfGroup (G.2.3), and Modular group data
-            // (G.4.2) form ordered channel sequences in separate sections. G.4.2 assigns
-            // channels to passes using min(hshift, vshift), but residual relevance is
-            // determined by the axis of the squeeze itself: horizontal residuals cancel
-            // once output downsampling reaches their horizontal shift, and vertical
-            // residuals cancel once it reaches their vertical shift. Keep average channels,
-            // which may be needed to produce the requested coarse LF image.
-            //
-            // Trailing residuals can be omitted from a substream entirely. Interleaved
-            // residuals still have to be parsed to preserve entropy/channel numbering,
-            // but their decoded buffers are discarded without running the squeeze.
-            for (section_id, indices) in section_buffer_indices.iter().enumerate() {
-                let mask = &mut section_read_masks[section_id];
-                for (keep, &buffer) in mask.iter_mut().zip(indices) {
-                    *keep = !skippable_residual[buffer];
-                    has_skipped_modular_channels |= !*keep;
-                }
-                while section_read_counts[section_id] > 0
-                    && !mask[section_read_counts[section_id] - 1]
-                {
-                    section_read_counts[section_id] -= 1;
-                }
+        for (section_id, mask) in section_read_masks.iter_mut().enumerate() {
+            has_skipped_modular_channels |= mask.iter().any(|&keep| !keep);
+            while section_read_counts[section_id] > 0
+                && !mask[section_read_counts[section_id] - 1]
+            {
+                section_read_counts[section_id] -= 1;
             }
         }
 

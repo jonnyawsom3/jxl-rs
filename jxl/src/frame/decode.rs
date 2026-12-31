@@ -301,10 +301,33 @@ impl Frame {
             None
         };
 
+        let lf_frame_ds_shift = if frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level > 0
+            && !frame_header.is_visible()
+            && frame_header.upsampling == 1
+            && frame_header.num_extra_channels == 0
+            && !frame_header.needs_blending()
+            && !frame_header.needs_extend(decoder_state.file_header.codestream_image_size())
+            && !frame_header.has_patches()
+            && !frame_header.has_splines()
+            && !frame_header.has_noise()
+            && !frame_header.can_be_referenced
+            && decoder_state.file_header.image_metadata.xyb_encoded
+            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty()
+        {
+            (decoder_state.output_downsampling_shift as usize)
+                .saturating_sub(3 * frame_header.lf_level as usize)
+        } else {
+            0
+        };
+        let lf_frame_data_source_shift =
+            3 * frame_header.lf_level as usize + lf_frame_ds_shift;
         let lf_frame_data = if frame_header.lf_level != 0 {
+            let size = frame_header.size_upsampled();
+            let size = (size.0.shrc(lf_frame_ds_shift), size.1.shrc(lf_frame_ds_shift));
             Some(
                 (0..3)
-                    .map(|_| Image::new(frame_header.size_upsampled()))
+                    .map(|_| Image::new(size))
                     .collect::<Result<Vec<_>, _>>()?
                     .try_into()
                     .unwrap(),
@@ -331,6 +354,7 @@ impl Frame {
             render_pipeline: None,
             reference_frame_data,
             lf_frame_data,
+            lf_frame_data_source_shift,
             section0_render_up_to_date: false,
             lf_finalized: false,
             patches: Arc::new(SharedSnapshot::new(PatchesDictionary::new(
