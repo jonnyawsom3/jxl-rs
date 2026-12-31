@@ -12,7 +12,7 @@ pub struct DownsampleStage {
 
 impl DownsampleStage {
     pub fn new(factor: u8, alpha: Vec<Option<(usize, bool)>>) -> Self {
-        assert!((1..=3).contains(&factor));
+        assert!((1..=6).contains(&factor));
 
         let from_channel = 0;
         let num_channels = alpha.len();

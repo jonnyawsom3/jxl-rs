@@ -392,6 +392,8 @@ impl Frame {
             return 0;
         }
 
+        // Annex F.1 scales a frame's dimensions by 2^(3 * lf_level) before output
+        // downsampling, so only the remaining shift applies to this frame's channels.
         let base_shift = header.lf_level as usize * 3;
         let mut shift = (self.decoder_state.output_downsampling_shift as usize)
             .saturating_sub(base_shift);

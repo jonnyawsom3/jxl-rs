@@ -260,7 +260,7 @@ pub struct FullModularImage {
     // channels, in which case the full substream is parsed and their buffers are discarded.
     section_read_counts: Vec<usize>,
     section_read_masks: Vec<Vec<bool>>,
-    has_skipped_hf_channels: bool,
+    has_skipped_modular_channels: bool,
     can_do_partial_render: bool,
     can_do_early_partial_render: bool,
     needed_section0_channels_for_early_render: usize,
@@ -312,8 +312,8 @@ impl FullModularImage {
             .is_none_or(|mask| !mask.iter().any(|&keep| keep))
     }
 
-    pub fn has_skipped_hf_channels(&self) -> bool {
-        self.has_skipped_hf_channels
+    pub fn has_skipped_modular_channels(&self) -> bool {
+        self.has_skipped_modular_channels
     }
 
     pub fn set_pipeline_used_channels(&mut self, used: &[bool]) {
@@ -382,7 +382,7 @@ impl FullModularImage {
                 section_buffer_indices: vec![vec![]; num_sections],
                 section_read_counts: vec![0; num_sections],
                 section_read_masks: vec![vec![]; num_sections],
-                has_skipped_hf_channels: false,
+                has_skipped_modular_channels: false,
                 can_do_partial_render: true,
                 can_do_early_partial_render: false,
                 needed_section0_channels_for_early_render: 0,
@@ -572,38 +572,47 @@ impl FullModularImage {
             .iter()
             .map(|indices| vec![true; indices.len()])
             .collect();
-        let mut has_skipped_hf_channels = false;
+        let mut has_skipped_modular_channels = false;
         if can_do_partial_render && ds_shift > 0 {
             let mut skippable_residual = vec![false; buffer_info.len()];
             for ts in &transform_steps {
-                if let transforms::step::TransformStep::HSqueeze {
-                    buf_in, buf_out, ..
-                }
-                | transforms::step::TransformStep::VSqueeze {
-                    buf_in, buf_out, ..
-                } = &ts.step
+                let (residual, output, horizontal) = match &ts.step {
+                    transforms::step::TransformStep::HSqueeze {
+                        buf_in, buf_out, ..
+                    } => (buf_in[1], *buf_out, true),
+                    transforms::step::TransformStep::VSqueeze {
+                        buf_in, buf_out, ..
+                    } => (buf_in[1], *buf_out, false),
+                    _ => continue,
+                };
+                let is_averaged_out_at_output_resolution = buffer_info[residual]
+                    .info
+                    .shift
+                    .is_some_and(|(sx, sy)| (if horizontal { sx } else { sy }) <= ds_shift);
+                if buffer_info[residual].coded_channel_id >= 0
+                    && !buffer_info[output].info.followed_by_palette
+                    && is_averaged_out_at_output_resolution
                 {
-                    let residual = buf_in[1];
-                    if buffer_info[residual].coded_channel_id >= 0
-                        && !buffer_info[*buf_out].info.followed_by_palette
-                        && buffer_info[residual]
-                            .info
-                            .shift
-                            .is_some_and(|(sx, sy)| sx <= ds_shift && sy <= ds_shift)
-                    {
-                        skippable_residual[residual] = true;
-                    }
+                    skippable_residual[residual] = true;
                 }
             }
 
-            // Preserve coded-channel ordering. Trailing residuals can be omitted from the
-            // substream entirely; interleaved residuals must still be parsed to reach later
-            // channels, but their decoded buffers are discarded without running the squeeze.
-            for (section_id, indices) in section_buffer_indices.iter().enumerate().skip(2) {
+            // GlobalModular (G.1.3), ModularLfGroup (G.2.3), and Modular group data
+            // (G.4.2) form ordered channel sequences in separate sections. G.4.2 assigns
+            // channels to passes using min(hshift, vshift), but residual relevance is
+            // determined by the axis of the squeeze itself: horizontal residuals cancel
+            // once output downsampling reaches their horizontal shift, and vertical
+            // residuals cancel once it reaches their vertical shift. Keep average channels,
+            // which may be needed to produce the requested coarse LF image.
+            //
+            // Trailing residuals can be omitted from a substream entirely. Interleaved
+            // residuals still have to be parsed to preserve entropy/channel numbering,
+            // but their decoded buffers are discarded without running the squeeze.
+            for (section_id, indices) in section_buffer_indices.iter().enumerate() {
                 let mask = &mut section_read_masks[section_id];
                 for (keep, &buffer) in mask.iter_mut().zip(indices) {
                     *keep = !skippable_residual[buffer];
-                    has_skipped_hf_channels |= !*keep;
+                    has_skipped_modular_channels |= !*keep;
                 }
                 while section_read_counts[section_id] > 0
                     && !mask[section_read_counts[section_id] - 1]
@@ -619,7 +628,7 @@ impl FullModularImage {
             section_buffer_indices,
             section_read_counts,
             section_read_masks,
-            has_skipped_hf_channels,
+            has_skipped_modular_channels,
             can_do_partial_render,
             can_do_early_partial_render: can_do_partial_render && has_squeeze_transform,
             needed_section0_channels_for_early_render: num_channels + num_meta_channels,
@@ -648,10 +657,30 @@ impl FullModularImage {
     ) -> Result<bool> {
         let allow_partial = allow_partial && self.can_do_early_partial_render;
         let mut decoded_if_partial = 0;
+        let all_indices = &self.section_buffer_indices[0];
+        let read_mask = &self.section_read_masks[0];
+        let read_count = self.section_read_counts[0];
+        let full_substream_info = if read_count < all_indices.len() {
+            Some(all_indices.iter().fold(
+                (0usize, 0usize),
+                |(samples, width), &buffer| {
+                    let size = self.buffer_info[buffer].buffer_grid[0].size;
+                    if size.0 == 0 || size.1 == 0 {
+                        (samples, width)
+                    } else {
+                        (samples + size.0 * size.1, width.max(size.0))
+                    }
+                },
+            ))
+        } else {
+            None
+        };
+
+        let decode_indices = &all_indices[..read_count];
         let mut scratch = self.recycler.modular_scratch.get();
         let ret = with_buffers(
             &self.buffer_info,
-            &self.section_buffer_indices[0],
+            decode_indices,
             0,
             &self.recycler,
             |bufs| {
@@ -666,30 +695,39 @@ impl FullModularImage {
                     &mut scratch,
                     &self.recycler,
                     self.level5_limits,
-                    None,
+                    full_substream_info,
                 )
             },
         );
         drop(scratch);
 
-        let total_buffers = self.section_buffer_indices[0].len();
-
+        let total_buffers = all_indices.len();
         let num_decoded = match (ret, allow_partial) {
-            // Decoded section completely.
-            (Ok(_), _) => total_buffers,
+            // Only the retained prefix needs to be decoded. Skipped suffix channels are
+            // intentionally absent from this output resolution.
+            (Ok(_), _) => read_count,
             (Err(_), true) => decoded_if_partial,
-            (Err(e), false) => {
-                return Err(e);
-            }
+            (Err(e), false) => return Err(e),
         };
 
-        // Avoid green martians
+        // Drop any interleaved squeeze residuals that were parsed only to preserve the
+        // channel sequence. The retained buffers remain available to the transform graph.
+        for (&buffer, &keep) in all_indices.iter().zip(read_mask) {
+            if !keep {
+                let grid = &self.buffer_info[buffer].buffer_grid[0];
+                if let Some(channel) = grid.data.try_write().unwrap().take() {
+                    self.recycler.recycle_raw_buffer(channel.data);
+                }
+            }
+        }
+
+        // Avoid green martians.
         self.has_decoded_data.fetch_or(
             num_decoded >= self.needed_section0_channels_for_early_render && num_decoded > 0,
             Ordering::Relaxed,
         );
 
-        if num_decoded >= total_buffers {
+        if num_decoded >= read_count {
             self.mark_final(0, 0);
             self.delayed_ready_sections
                 .try_lock()
@@ -699,9 +737,13 @@ impl FullModularImage {
             // at least once per decode.
             return Ok(true);
         }
+
         let mut need_rerender = false;
-        for b in self.section_buffer_indices[0].iter().take(num_decoded) {
-            let bi = &mut self.buffer_info[*b];
+        for (&buffer, &keep) in all_indices.iter().zip(read_mask).take(num_decoded) {
+            if !keep {
+                continue;
+            }
+            let bi = &mut self.buffer_info[buffer];
             let buf = &mut bi.buffer_grid[0];
             buf.extract_needed_borders(self.storage, &self.recycler)?;
             if buf.data_status == DataStatus::Final {
@@ -712,6 +754,7 @@ impl FullModularImage {
             // decoded all the sections. Thus, mark the sections as partially decoded.
             buf.data_status = DataStatus::Partial;
         }
+        debug_assert!(num_decoded <= total_buffers);
         Ok(need_rerender)
     }
 

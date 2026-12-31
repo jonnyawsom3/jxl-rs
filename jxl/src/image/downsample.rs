@@ -26,7 +26,7 @@ pub(crate) fn box_average(
         data_type,
         DataTypeTag::F32 | DataTypeTag::I32 | DataTypeTag::I16 | DataTypeTag::F64
     ));
-    assert!((1..=3).contains(&shift));
+    assert!((1..=6).contains(&shift));
     assert!(src_rows.len() <= (1 << shift));
     let src_width = src_rows[0].len() / data_type.size();
     let dst_width = dst_row.len() / data_type.size();

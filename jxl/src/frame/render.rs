@@ -319,12 +319,12 @@ impl Frame {
         let should_render_non_final = self.allow_rendering_before_last_pass() && do_flush;
         let max_passes = self.max_needed_passes();
         let modular_global = &mut self.lf_global.as_mut().unwrap().modular_global;
-        let has_skipped_hf = modular_global.has_skipped_hf_channels();
+        let has_skipped_modular_channels = modular_global.has_skipped_modular_channels();
         modular_global.set_pipeline_used_channels(pipeline_mut!(self, p, p.used_channel_mask()));
 
         // STEP 1: figure out what modular buffers will be finalized during this decode, and mark them
         // as such.
-        let mut finished_skipped_hf_groups = Vec::new();
+        let mut finished_skipped_groups = Vec::new();
         for (group, passes) in groups.iter() {
             self.group_status.need_vardct_flush.insert(*group);
             self.group_status.need_modular_flush.insert(*group);
@@ -342,8 +342,8 @@ impl Frame {
                     self.group_status.update_status(*group, c, status);
                 }
             }
-            if has_skipped_hf && all_needed_done && !should_render_non_final {
-                finished_skipped_hf_groups.push(*group);
+            if has_skipped_modular_channels && all_needed_done && !should_render_non_final {
+                finished_skipped_groups.push(*group);
             }
             for (pass, _) in passes.iter() {
                 modular_global.mark_final(2 + *pass, *group);
@@ -440,7 +440,7 @@ impl Frame {
                 }
             }
         } else {
-            for group in finished_skipped_hf_groups {
+            for group in finished_skipped_groups {
                 self.group_status.need_modular_flush.remove(&group);
                 modular_global.request_rerender(&self.header, group);
             }
@@ -465,7 +465,7 @@ impl Frame {
         // STEP 3: Make sure modular_global is ready to run, and prepare the list of
         // all the decoding/rendering steps that we want to run.
         modular_global.prepare_render(&self.header, |g, c, is_final| {
-            let is_final = is_final || (has_skipped_hf && !should_render_non_final);
+            let is_final = is_final || (has_skipped_modular_channels && !should_render_non_final);
             let sz = self.header.group_rect(g).size;
             weighted_work_area += sz.0 as u64 * sz.1 as u64;
             self.group_status.update_status(
@@ -541,7 +541,7 @@ impl Frame {
         // STEP 4: actually run the steps.
 
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
-            let complete = complete || (has_skipped_hf && !should_render_non_final);
+            let complete = complete || (has_skipped_modular_channels && !should_render_non_final);
             self.set_modular_render_input(
                 chan,
                 group,
