@@ -348,14 +348,212 @@ pub fn meta_apply_transforms(
     Ok((buffer_info, transform_steps))
 }
 
+fn resolve_buffer_at_shift(
+    buffer: usize,
+    target_shift: (usize, usize),
+    producer: &[Option<usize>],
+    transform_steps: &mut [TransformStep],
+    channel_info: &mut [ChannelInfo],
+) -> Option<usize> {
+    if channel_info[buffer].shift == Some(target_shift) {
+        return Some(buffer);
+    }
+
+    let transform_idx = producer[buffer]?;
+    match transform_steps[transform_idx].clone() {
+        TransformStep::HSqueeze { buf_in, .. } | TransformStep::VSqueeze { buf_in, .. } => {
+            let average_shift = channel_info[buf_in[0]].shift?;
+            if average_shift.0 > target_shift.0 || average_shift.1 > target_shift.1 {
+                return None;
+            }
+            resolve_buffer_at_shift(
+                buf_in[0],
+                target_shift,
+                producer,
+                transform_steps,
+                channel_info,
+            )
+        }
+        TransformStep::Rct { buf_in, buf_out, .. } => {
+            let mut resolved_inputs = buf_in;
+            for input in &mut resolved_inputs {
+                *input = resolve_buffer_at_shift(
+                    *input,
+                    target_shift,
+                    producer,
+                    transform_steps,
+                    channel_info,
+                )?;
+            }
+            let first = channel_info[resolved_inputs[0]];
+            if resolved_inputs[1..]
+                .iter()
+                .any(|&input| !first.is_equivalent(&channel_info[input]))
+            {
+                return None;
+            }
+
+            if let TransformStep::Rct { buf_in, .. } = &mut transform_steps[transform_idx] {
+                *buf_in = resolved_inputs;
+            }
+            for (&output, &input) in buf_out.iter().zip(resolved_inputs.iter()) {
+                channel_info[output].size = channel_info[input].size;
+                channel_info[output].shift = channel_info[input].shift;
+                channel_info[output].bit_depth = channel_info[input].bit_depth;
+            }
+            Some(buffer)
+        }
+        TransformStep::Palette {
+            buf_in,
+            buf_out,
+            ..
+        } => {
+            let resolved_input = resolve_buffer_at_shift(
+                buf_in,
+                target_shift,
+                producer,
+                transform_steps,
+                channel_info,
+            )?;
+            if let TransformStep::Palette { buf_in, .. } = &mut transform_steps[transform_idx] {
+                *buf_in = resolved_input;
+            }
+            for output in buf_out {
+                channel_info[output].size = channel_info[resolved_input].size;
+                channel_info[output].shift = channel_info[resolved_input].shift;
+                channel_info[output].bit_depth = channel_info[resolved_input].bit_depth;
+            }
+            Some(buffer)
+        }
+        TransformStep::Output { .. } => None,
+    }
+}
+
 #[instrument(level = "trace", skip_all, ret, err)]
 pub fn make_grids(
     frame_header: &FrameHeader,
-    transform_steps: Vec<TransformStep>,
+    mut transform_steps: Vec<TransformStep>,
     section_buffer_indices: &[Vec<usize>],
     buffer_info: &mut Vec<ModularBufferInfo>,
     color_channels: usize,
-) -> Result<Vec<TransformStepChunk>> {
+    downsampling_shift: usize,
+) -> Result<(
+    Vec<TransformStepChunk>,
+    Vec<usize>,
+    bool,
+    bool,
+)> {
+    // For exact modular downsampling, bypass squeeze transforms above the requested
+    // resolution and make the output transforms consume the matching average channels.
+    // Keep the squeeze that produces that average, including the residuals needed to decode it.
+    let mut output_sources: Vec<usize> = (0..buffer_info.len()).collect();
+    let mut section_read_counts: Vec<usize> =
+        section_buffer_indices.iter().map(Vec::len).collect();
+    if downsampling_shift > 0 {
+        let mut producer = vec![None; buffer_info.len()];
+        for (transform_idx, transform) in transform_steps.iter().enumerate() {
+            let outputs: &[usize] = match transform {
+                TransformStep::Rct { buf_out, .. } => buf_out,
+                TransformStep::Palette { buf_out, .. } => buf_out,
+                TransformStep::HSqueeze { buf_out, .. }
+                | TransformStep::VSqueeze { buf_out, .. } => std::slice::from_ref(buf_out),
+                TransformStep::Output { .. } => &[],
+            };
+            for &output in outputs {
+                producer[output] = Some(transform_idx);
+            }
+        }
+
+        let mut channel_info: Vec<_> = buffer_info.iter().map(|b| b.info).collect();
+        for (output, info) in buffer_info.iter().enumerate() {
+            if info.info.output_channel_idx.is_none() {
+                continue;
+            }
+            let Some((sx, sy)) = info.info.shift else {
+                continue;
+            };
+            let Some(target_x) = sx.checked_add(downsampling_shift) else {
+                continue;
+            };
+            let Some(target_y) = sy.checked_add(downsampling_shift) else {
+                continue;
+            };
+            let mut candidate_steps = transform_steps.clone();
+            let mut candidate_info = channel_info.clone();
+            if let Some(source) = resolve_buffer_at_shift(
+                output,
+                (target_x, target_y),
+                &producer,
+                &mut candidate_steps,
+                &mut candidate_info,
+            ) {
+                output_sources[output] = source;
+                transform_steps = candidate_steps;
+                channel_info = candidate_info;
+            }
+        }
+        for (buffer, info) in buffer_info.iter_mut().zip(channel_info) {
+            buffer.info = info;
+        }
+
+        // Only coded channels needed to produce the selected average levels need to be
+        // decoded. With in-place squeeze ordering this is a prefix through the last needed
+        // channel, not necessarily just the non-residual channels.
+        let mut producer = vec![None; buffer_info.len()];
+        for (transform_idx, transform) in transform_steps.iter().enumerate() {
+            let outputs: &[usize] = match transform {
+                TransformStep::Rct { buf_out, .. } => buf_out,
+                TransformStep::Palette { buf_out, .. } => buf_out,
+                TransformStep::HSqueeze { buf_out, .. }
+                | TransformStep::VSqueeze { buf_out, .. } => std::slice::from_ref(buf_out),
+                TransformStep::Output { .. } => &[],
+            };
+            for &output in outputs {
+                producer[output] = Some(transform_idx);
+            }
+        }
+        let mut needed_buffers = vec![false; buffer_info.len()];
+        let mut needed_transforms = vec![false; transform_steps.len()];
+        let mut stack: Vec<usize> = buffer_info
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.info.output_channel_idx.map(|_| output_sources[i]))
+            .collect();
+        while let Some(buffer) = stack.pop() {
+            if std::mem::replace(&mut needed_buffers[buffer], true) {
+                continue;
+            }
+            let Some(transform_idx) = producer[buffer] else {
+                continue;
+            };
+            if std::mem::replace(&mut needed_transforms[transform_idx], true) {
+                continue;
+            }
+            match &transform_steps[transform_idx] {
+                TransformStep::Rct { buf_in, .. } => stack.extend(buf_in),
+                TransformStep::Palette { buf_in, buf_pal, .. } => {
+                    stack.push(*buf_in);
+                    stack.push(*buf_pal);
+                }
+                TransformStep::HSqueeze { buf_in, .. }
+                | TransformStep::VSqueeze { buf_in, .. } => stack.extend(buf_in),
+                TransformStep::Output { .. } => {}
+            }
+        }
+        transform_steps = transform_steps
+            .into_iter()
+            .zip(needed_transforms)
+            .filter_map(|(step, needed)| needed.then_some(step))
+            .collect();
+
+        for section in 1..section_buffer_indices.len() {
+            section_read_counts[section] = section_buffer_indices[section]
+                .iter()
+                .rposition(|&buffer| needed_buffers[buffer])
+                .map_or(0, |index| index + 1);
+        }
+    }
+
     // Initialize grid sizes, starting from coded channels.
     for i in section_buffer_indices[1].iter() {
         buffer_info[*i].grid_kind = ModularGridKind::Lf;
@@ -730,61 +928,63 @@ pub fn make_grids(
 
     // Add "output" transform steps.
     // TODO(veluca): filter this by pipeline_used_channels.
-    for (idx, bi) in buffer_info.iter_mut().enumerate() {
-        if let Some(chan) = bi.info.output_channel_idx {
-            let (shift_x, shift_y) = bi.info.shift.unwrap_or((0, 0));
-            let gsx = frame_header.group_dim().shrc(shift_x);
-            let gsy = frame_header.group_dim().shrc(shift_y);
-            // If the channel has a grid size of Hf groups, then we can just output
-            // the entire buffer. Otherwise, we need to copy the region of the image
-            // that corresponds to a HF group.
-            let grid_dim = match bi.grid_kind {
-                ModularGridKind::None => frame_header.size().0.max(frame_header.size().1),
-                ModularGridKind::Hf => frame_header.group_dim(),
-                ModularGridKind::Lf => frame_header.lf_group_dim(),
-            };
-            let gtx = grid_dim.shrc(shift_x);
-            let gty = grid_dim.shrc(shift_y);
+    for idx in 0..buffer_info.len() {
+        let Some(chan) = buffer_info[idx].info.output_channel_idx else {
+            continue;
+        };
+        let source = output_sources[idx];
+        let (shift_x, shift_y) = buffer_info[source].info.shift.unwrap_or((0, 0));
+        let gsx = frame_header.group_dim().shrc(shift_x);
+        let gsy = frame_header.group_dim().shrc(shift_y);
+        // If the channel has a grid size of Hf groups, then we can just output
+        // the entire buffer. Otherwise, we need to copy the region of the image
+        // that corresponds to a HF group.
+        let grid_dim = match buffer_info[source].grid_kind {
+            ModularGridKind::None => frame_header.size().0.max(frame_header.size().1),
+            ModularGridKind::Hf => frame_header.group_dim(),
+            ModularGridKind::Lf => frame_header.lf_group_dim(),
+        };
+        let gtx = grid_dim.shrc(shift_x);
+        let gty = grid_dim.shrc(shift_y);
 
-            let group_shape = frame_header.size_groups();
-            for y in 0..group_shape.1 {
-                let gy = y * gsy / gty;
-                let gyo = y * gsy - gy * gty;
-                for x in 0..group_shape.0 {
-                    let gx = x * gsx / gtx;
-                    let gxo = x * gsx - gx * gtx;
-                    let grid = gy * bi.grid_shape.0 + gx;
-                    let rect = if gxo == 0 && gyo == 0 && gtx == gsx && gty == gsy {
-                        None
-                    } else {
-                        let rect = Rect {
-                            origin: (gxo, gyo),
-                            size: (gsx, gsy),
-                        };
-                        Some(rect.clip(bi.buffer_grid[grid].size))
+        let group_shape = frame_header.size_groups();
+        for y in 0..group_shape.1 {
+            let gy = y * gsy / gty;
+            let gyo = y * gsy - gy * gty;
+            for x in 0..group_shape.0 {
+                let gx = x * gsx / gtx;
+                let gxo = x * gsx - gx * gtx;
+                let grid = gy * buffer_info[source].grid_shape.0 + gx;
+                let rect = if gxo == 0 && gyo == 0 && gtx == gsx && gty == gsy {
+                    None
+                } else {
+                    let rect = Rect {
+                        origin: (gxo, gyo),
+                        size: (gsx, gsy),
                     };
-                    let chans = if chan == 0 && color_channels == 1 {
-                        0..=2
-                    } else {
-                        chan..=chan
-                    };
-                    for c in chans {
-                        bi.buffer_grid[grid]
-                            .used_by_transforms_final
-                            .push(grid_transform_steps.len());
-                        bi.buffer_grid[grid].full_uses_count_final += 1;
-                        grid_transform_steps.push(TransformStepChunk {
-                            step: TransformStep::Output {
-                                buf_in: idx,
-                                rect,
-                                group: y * frame_header.size_groups().0 + x,
-                                channel: c,
-                            },
-                            grid_pos: (gx, gy),
-                            missing_final_deps: 1,
-                            missing_deps: AtomicUsize::new(0),
-                        });
-                    }
+                    Some(rect.clip(buffer_info[source].buffer_grid[grid].size))
+                };
+                let chans = if chan == 0 && color_channels == 1 {
+                    0..=2
+                } else {
+                    chan..=chan
+                };
+                for c in chans {
+                    buffer_info[source].buffer_grid[grid]
+                        .used_by_transforms_final
+                        .push(grid_transform_steps.len());
+                    buffer_info[source].buffer_grid[grid].full_uses_count_final += 1;
+                    grid_transform_steps.push(TransformStepChunk {
+                        step: TransformStep::Output {
+                            buf_in: source,
+                            rect,
+                            group: y * frame_header.size_groups().0 + x,
+                            channel: c,
+                        },
+                        grid_pos: (gx, gy),
+                        missing_final_deps: 1,
+                        missing_deps: AtomicUsize::new(0),
+                    });
                 }
             }
         }
@@ -796,7 +996,43 @@ pub fn make_grids(
         }
     }
 
+    let has_small_group_tiles = buffer_info.iter().any(|bi| {
+        bi.grid_kind != ModularGridKind::None && {
+            let shift = bi.info.shift.unwrap_or((0, 0));
+            let (gw, gh) = bi.grid_kind.grid_dim(frame_header, shift);
+            gw <= 1 || gh <= 1
+        }
+    });
+    let has_cross_group_deps = has_small_group_tiles
+        || transform_steps_cross_group_dependencies(&grid_transform_steps, buffer_info);
+
     trace!(?grid_transform_steps, ?buffer_info);
 
-    Ok(grid_transform_steps)
+    Ok((
+        grid_transform_steps,
+        section_read_counts,
+        has_small_group_tiles,
+        has_cross_group_deps,
+    ))
+}
+
+fn transform_steps_cross_group_dependencies(
+    steps: &[TransformStepChunk],
+    buffer_info: &[ModularBufferInfo],
+) -> bool {
+    steps.iter().any(|chunk| match &chunk.step {
+        TransformStep::Output { .. } => false,
+        TransformStep::Rct {
+            buf_in, buf_out, ..
+        } => {
+            !matches!(
+                buffer_info[buf_in[0]].grid_kind,
+                ModularGridKind::Hf | ModularGridKind::None
+            ) || !matches!(
+                buffer_info[buf_out[0]].grid_kind,
+                ModularGridKind::Hf | ModularGridKind::None
+            )
+        }
+        _ => true,
+    })
 }

@@ -307,7 +307,21 @@ impl ModularBuffer {
             Ordering::Release,
             Ordering::Acquire,
             |remaining_pre| {
-                let remaining = remaining_pre.checked_sub(1).unwrap();
+                let Some(remaining) = remaining_pre.checked_sub(1) else {
+                    // The buffer has no outstanding progressive consumers. Clone it instead of
+                    // underflowing the counter; final-use accounting still owns its lifetime.
+                    if ret.is_none() {
+                        ret = Some(
+                            self.data
+                                .try_read()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .try_clone(recycler),
+                        );
+                    }
+                    return None;
+                };
                 if ret.is_none() {
                     if remaining == 0 {
                         ret = Some(Ok(self.data.try_write().unwrap().take().unwrap()))
@@ -341,20 +355,16 @@ impl ModularBuffer {
             return;
         }
         #[allow(deprecated)]
-        let _ = self.remaining_uses.fetch_update(
+        if let Ok(1) = self.remaining_uses.fetch_update(
             Ordering::Release,
             Ordering::Acquire,
-            |remaining_pre: usize| {
-                let remaining = remaining_pre.checked_sub(1).unwrap();
-                if remaining == 0 {
-                    let old_data = self.data.try_write().unwrap().take();
-                    if let Some(chan) = old_data {
-                        recycler.recycle_raw_buffer(chan.data);
-                    }
-                }
-                Some(remaining)
-            },
-        );
+            |remaining| remaining.checked_sub(1),
+        ) {
+            let old_data = self.data.try_write().unwrap().take();
+            if let Some(chan) = old_data {
+                recycler.recycle_raw_buffer(chan.data);
+            }
+        }
     }
 
     pub fn mark_final_use_done(&self, recycler: &BufferRecycler) {

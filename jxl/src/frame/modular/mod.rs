@@ -515,12 +515,25 @@ impl FullModularImage {
             }
         }
 
-        let transform_steps = transforms::meta_apply::make_grids(
+        let squeeze_downsampling_shift = if frame_header.encoding
+            == crate::headers::frame_header::Encoding::Modular
+        {
+            ds_shift
+        } else {
+            0
+        };
+        let (
+            transform_steps,
+            mut section_read_counts,
+            has_small_group_tiles,
+            has_cross_group_deps,
+        ) = transforms::meta_apply::make_grids(
             frame_header,
             transform_steps,
             &section_buffer_indices,
             &mut buffer_info,
             modular_color_channels,
+            squeeze_downsampling_shift,
         )?;
 
         #[cfg(feature = "tracing")]
@@ -560,62 +573,45 @@ impl FullModularImage {
             .filter(|b| b.coded_channel_id >= 0 && b.info.is_meta())
             .count();
 
-        let has_small_group_tiles = buffer_info.iter().any(|bi| {
-            bi.grid_kind != ModularGridKind::None && {
-                let shift = bi.info.shift.unwrap_or((0, 0));
-                let (gw, gh) = bi.grid_kind.grid_dim(frame_header, shift);
-                gw <= 1 || gh <= 1
-            }
-        });
-
         let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
-        // Cropping may discard groups only when every transform is group-local. Squeeze and
-        // palette transforms can depend on neighboring tiles; RCT is group-local only when all
-        // of its inputs and outputs use HF/whole-image grids.
-        let has_cross_group_deps = has_small_group_tiles
-            || transform_steps.iter().any(|chunk| match &chunk.step {
-                transforms::step::TransformStep::Output { .. } => false,
-                transforms::step::TransformStep::Rct {
-                    buf_in, buf_out, ..
-                } => {
-                    !matches!(
-                        buffer_info[buf_in[0]].grid_kind,
-                        ModularGridKind::Hf | ModularGridKind::None
-                    ) || !matches!(
-                        buffer_info[buf_out[0]].grid_kind,
-                        ModularGridKind::Hf | ModularGridKind::None
-                    )
-                }
-                _ => true,
-            });
+        let mut has_skipped_hf_channels = section_read_counts
+            .iter()
+            .zip(&section_buffer_indices)
+            .skip(1)
+            .any(|(&read, indices)| read < indices.len());
 
-        let mut section_read_counts: Vec<usize> =
-            section_buffer_indices.iter().map(Vec::len).collect();
-        let mut has_skipped_hf_channels = false;
-        if can_do_partial_render && ds_shift > 0 {
+        // VarDCT squeeze residuals can be omitted at coarse output scales. Modular frames
+        // select their exact average buffers in make_grids(), which also prunes the unused
+        // squeeze transforms and computes the required coded-channel prefix.
+        if can_do_partial_render
+            && frame_header.encoding == crate::headers::frame_header::Encoding::VarDCT
+            && ds_shift >= 3
+        {
             let mut skippable_residual = vec![false; buffer_info.len()];
             for chunk in &transform_steps {
                 let (residual, output) = match &chunk.step {
                     transforms::step::TransformStep::HSqueeze { buf_in, buf_out, .. }
                     | transforms::step::TransformStep::VSqueeze { buf_in, buf_out, .. } => {
-                        (buf_in[1], buf_out.to_owned())
+                        (buf_in[1], *buf_out)
                     }
                     _ => continue,
                 };
                 let residual_info = &buffer_info[residual];
                 let channel_shift = residual_info.info.shift.unwrap_or((0, 0));
+                let output_shift = buffer_info[output].info.shift.unwrap_or((0, 0));
+                let target_shift = (
+                    output_shift.0.saturating_add(ds_shift),
+                    output_shift.1.saturating_add(ds_shift),
+                );
                 if residual_info.coded_channel_id >= 0
                     && !buffer_info[output].info.followed_by_palette
-                    && channel_shift.0 <= ds_shift
-                    && channel_shift.1 <= ds_shift
+                    && channel_shift.0 <= target_shift.0
+                    && channel_shift.1 <= target_shift.1
                 {
                     skippable_residual[residual] = true;
                 }
             }
 
-            // A modular substream is entropy-coded in channel order. We can safely stop after
-            // a prefix only when every omitted channel is a trailing residual; in-place
-            // squeeze layouts that interleave required channels therefore fall back to decoding.
             for section in 1..section_buffer_indices.len() {
                 let indices = &section_buffer_indices[section];
                 let mut keep_len = indices.len();
@@ -623,7 +619,7 @@ impl FullModularImage {
                     keep_len -= 1;
                 }
                 if keep_len < indices.len() {
-                    section_read_counts[section] = keep_len;
+                    section_read_counts[section] = section_read_counts[section].min(keep_len);
                     has_skipped_hf_channels = true;
                 }
             }
@@ -935,6 +931,16 @@ impl FullModularImage {
     }
 
     fn mark_final_with_read_count(&mut self, section_id: usize, grid: usize, read_count: usize) {
+        if read_count == 0 {
+            self.delayed_ready_sections
+                .lock()
+                .unwrap()
+                .insert((section_id, grid));
+            // Also release dependencies immediately if this section is being finalized after
+            // prepare_render() has already installed them. The delayed entry is harmless then:
+            // update_deps drains each buffer's current-use list exactly once.
+            self.mark_section_ready(section_id, grid);
+        }
         if !self.finalized_sections.insert((section_id, grid)) {
             return;
         }

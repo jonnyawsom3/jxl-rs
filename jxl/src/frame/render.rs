@@ -359,11 +359,11 @@ impl Frame {
                     }
                 }
             }
-            // Mark intentionally omitted HF passes as final too. Skipped squeeze residuals
-            // remain zero, allowing the modular transform graph to select the exact average
-            // level instead of waiting for sections that will never be read.
+            // A pass beyond the requested downsampling level is not merely complete: none of
+            // its channels were decoded. Mark them as known-zero so squeeze transforms can
+            // select the matching average level instead of waiting for missing residual data.
             for pass in max_passes..self.header.passes.num_passes as usize {
-                modular_global.mark_final(2 + pass, *group);
+                modular_global.mark_skipped_final(2 + pass, *group);
             }
         }
 
