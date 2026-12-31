@@ -511,6 +511,7 @@ impl FrameInfo {
         } else {
             frame.header.passes.num_passes as usize
         };
+        let need_hf_meta = !is_complete || frame.max_needed_vardct_passes() > 0;
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
@@ -522,11 +523,11 @@ impl FrameInfo {
                 &mut br,
                 lf_splitter.as_ref(),
                 hf_meta_splitter.as_ref(),
-                max_passes > 0,
+                need_hf_meta,
             )?;
         }
         frame.post_decode_lf_group(0);
-        if max_passes > 0 {
+        if need_hf_meta {
             frame.decode_hf_global(&mut br)?;
         }
         frame.finalize_lf(parallel_runner)?;
@@ -593,7 +594,7 @@ impl FrameInfo {
         }
 
         let max_passes = frame.max_needed_passes();
-        let need_hf_meta = max_passes > 0;
+        let need_hf_meta = frame.max_needed_vardct_passes() > 0;
 
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
@@ -643,7 +644,7 @@ impl FrameInfo {
             frame.finalize_lf(parallel_runner)?;
         }
 
-        if max_passes == 0 {
+        if !need_hf_meta {
             self.hf_global_section = None;
             self.section_state.hf_global_done = true;
         } else if let Some(hf_global) = self.hf_global_section.take() {

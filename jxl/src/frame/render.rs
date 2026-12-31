@@ -244,15 +244,29 @@ impl Frame {
         output_profile: &JxlColorProfile,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
-        if !do_flush && groups.is_empty() {
-            // Nothing to do.
-            return Ok(false);
-        }
-
         if self.render_pipeline.is_none() || self.lf_global.is_none() {
             assert_eq!(groups.iter().map(|x| x.1.len()).sum::<usize>(), 0);
             // We don't yet have any output ready (as the pipeline would be initialized otherwise),
             // so exit without doing anything.
+            return Ok(false);
+        }
+
+        // VarDCT always has an LF representation at 1:8, even when the codestream
+        // has no dedicated LFFrame. Render that representation directly whenever it
+        // is sufficient for the requested output, before allocating full-resolution
+        // render buffers or scheduling any VarDCT upsampling/HF reconstruction.
+        let mut lf_preview_rendered = false;
+        if self.lf_finalized && self.header.encoding == Encoding::VarDCT {
+            if let Some(buffers) = api_buffers.as_deref_mut() {
+                lf_preview_rendered = self.maybe_preview_lf_frame(
+                    pixel_format,
+                    buffers,
+                    output_profile,
+                    parallel_runner,
+                )?;
+            }
+        }
+        if !do_flush && groups.is_empty() && !lf_preview_rendered {
             return Ok(false);
         }
 
@@ -631,6 +645,7 @@ impl Frame {
             }
 
             if do_flush
+                && !self.decoder_state.lf_preview_is_final
                 && let Some(buffers) = api_buffers
                 && has_decoded_data
             {
@@ -640,7 +655,9 @@ impl Frame {
                     output_profile,
                     parallel_runner,
                 );
-            } else if self.group_status.incomplete_groups == 0 {
+            } else if self.group_status.incomplete_groups == 0
+                && !self.decoder_state.lf_preview_is_final
+            {
                 // If we are not requesting another flush at the end of the LF frame, we
                 // probably have a partial render. Ensure we re-render the LF frame when
                 // decoding the actual frame.
@@ -648,7 +665,7 @@ impl Frame {
             }
         }
 
-        Ok(rendered)
+        Ok(rendered || lf_preview_rendered)
     }
 
     #[allow(clippy::too_many_arguments)]

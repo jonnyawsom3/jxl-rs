@@ -203,6 +203,7 @@ impl Frame {
         frame_counters: (usize, usize),
         buffer_recycler: Arc<BufferRecycler>,
     ) -> Result<Box<Self>> {
+        decoder_state.lf_preview_is_final = false;
         if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level > 0 {
             decoder_state.lf_frame_was_rendered = false;
         }
@@ -213,13 +214,40 @@ impl Frame {
         let color_channels = if is_gray { 1 } else { 3 };
         let size_blocks = frame_header.size_blocks();
         let lf_image = if frame_header.has_lf_frame() {
-            if !decoder_state.lf_frames[frame_header.lf_level as usize]
-                .as_ref()
-                .is_some_and(|lf| {
-                    lf.iter()
-                        .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
-                })
-            {
+            let metadata = &decoder_state.file_header.image_metadata;
+            let can_use_downsampled_lf = frame_header.encoding == Encoding::VarDCT
+                && metadata.xyb_encoded
+                && metadata.extra_channel_info.is_empty()
+                && frame_header.num_extra_channels == 0
+                && !frame_header.needs_blending()
+                && !frame_header.can_be_referenced
+                && !frame_header.has_patches()
+                && !frame_header.has_splines()
+                && !frame_header.has_noise()
+                && frame_header.upsampling == 1;
+            let mut slot = frame_header.lf_level as usize;
+            let mut valid_lf_frame = false;
+            while slot < decoder_state.lf_frames.len() {
+                if let Some(lf) = decoder_state.lf_frames[slot].as_ref() {
+                    let source_shift = decoder_state.lf_frame_source_shifts[slot] as u32;
+                    let usable_at_output_resolution = can_use_downsampled_lf
+                        && source_shift <= decoder_state.output_downsampling_shift;
+                    let dimensions_match = !decoder_state.lf_frame_is_lf_image[slot]
+                        && lf.iter().all(|ch| {
+                            ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1
+                        });
+                    if usable_at_output_resolution || dimensions_match {
+                        valid_lf_frame = true;
+                    } else {
+                        break;
+                    }
+                }
+                if !decoder_state.lf_frame_uses_next_level[slot] {
+                    break;
+                }
+                slot += 1;
+            }
+            if !valid_lf_frame {
                 return Err(Error::NoLfFrame(frame_header.lf_level));
             }
             None
@@ -318,6 +346,9 @@ impl Frame {
             dirty_lf_groups: BTreeSet::new(),
             buffer_recycler,
             lf_preview_dirty_groups: BTreeSet::new(),
+            lf_preview_replaces_vardct: false,
+            lf_preview_source_is_lf_image: false,
+            lf_preview_source_uses_next_lf_frame: false,
         }))
     }
 
@@ -764,6 +795,13 @@ impl Frame {
         buffer_splitter: &BufferSplitter,
         force_render: bool,
     ) -> Result<()> {
+        // A direct LF preview is already sufficient for the requested resolution. In
+        // particular, do not reconstruct the VarDCT HF chain merely because modular
+        // data remains to be decoded in the same pass sections.
+        if self.decoder_state.lf_preview_is_final || self.lf_preview_replaces_vardct {
+            return Ok(());
+        }
+
         // Group was fully rendered already, nothing to do.
         if self.group_status.final_vardct_render_done.contains(&group) {
             return Ok(());
@@ -836,7 +874,7 @@ impl Frame {
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
         if (self.group_status.channel_status[group][0] == DataStatus::Zero
-            || self.max_needed_passes() == 0)
+            || self.max_needed_vardct_passes() == 0)
             && render_vardct
         {
             info!("Upsampling LF for group {group}");
@@ -892,7 +930,21 @@ impl Frame {
             assert!(force_render || self.max_needed_passes() == 0);
         }
 
-        self.decode_and_render_varct_and_noise(group, passes, buffer_splitter, force_render)?;
+        let vardct_pass_count = if self.header.encoding == Encoding::VarDCT {
+            let needed = self.max_needed_vardct_passes();
+            passes
+                .iter()
+                .position(|(pass, _)| *pass >= needed)
+                .unwrap_or(passes.len())
+        } else {
+            passes.len()
+        };
+        self.decode_and_render_varct_and_noise(
+            group,
+            &mut passes[..vardct_pass_count],
+            buffer_splitter,
+            force_render,
+        )?;
 
         let lf_global = self.lf_global.as_ref().unwrap();
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {

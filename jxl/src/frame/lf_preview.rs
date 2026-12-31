@@ -11,7 +11,7 @@ use crate::color::tf::TransferFunction;
 use crate::error::Result;
 use crate::frame::Frame;
 use crate::headers::Orientation;
-use crate::headers::frame_header::FrameType;
+use crate::headers::frame_header::{Encoding, FrameType};
 use crate::image::{DataTypeTag, Image, Rect};
 use crate::render::buffer_splitter::{BufferSplitter, OutputChannelRef, SaveStageBufferInfo};
 use crate::render::low_memory_pipeline::row_buffers::RowBuffer;
@@ -38,60 +38,121 @@ fn scale_rect(rect: Rect, shift: i32) -> Rect {
     }
 }
 
+fn logical_size(physical_size: usize, _group_dim: usize, channel_shift: usize) -> usize {
+    physical_size.shrc(channel_shift)
+}
+
+fn logical_to_storage(index: usize, group_dim: usize, channel_shift: usize) -> usize {
+    if group_dim == 0 {
+        return index;
+    }
+    let logical_group_dim = (group_dim >> channel_shift).max(1);
+    (index / logical_group_dim) * group_dim + (index % logical_group_dim)
+}
+
+#[inline]
+fn for_axis_samples(
+    output_coord: usize,
+    source_to_output_shift: i32,
+    source_size: usize,
+    mut f: impl FnMut(usize, f32),
+) {
+    if source_size == 0 {
+        return;
+    }
+    if source_to_output_shift > 0 {
+        let factor = (1usize << source_to_output_shift) as f64;
+        let source_pos = ((output_coord as f64 + 0.5) / factor - 0.5)
+            .clamp(0.0, source_size.saturating_sub(1) as f64);
+        let lo = source_pos.floor() as usize;
+        let hi = (lo + 1).min(source_size - 1);
+        let frac = (source_pos - lo as f64) as f32;
+        f(lo, 1.0 - frac);
+        if hi != lo {
+            f(hi, frac);
+        }
+    } else if source_to_output_shift < 0 {
+        let factor = 1usize << (-source_to_output_shift) as u32;
+        let start = output_coord.saturating_mul(factor).min(source_size - 1);
+        let end = start.saturating_add(factor).min(source_size);
+        let weight = 1.0 / (end - start) as f32;
+        for coord in start..end {
+            f(coord, weight);
+        }
+    } else {
+        f(output_coord.min(source_size - 1), 1.0);
+    }
+}
+
+#[inline]
 fn sample_lf_channel(
     image: &Image<f32>,
     x: usize,
     y: usize,
-    source_to_output_shift: i32,
+    source_to_output_shift_x: i32,
+    source_to_output_shift_y: i32,
+    group_dim: usize,
+    hshift: usize,
+    vshift: usize,
 ) -> f32 {
-    let size = image.size();
-    if source_to_output_shift > 0 {
-        let factor = (1usize << source_to_output_shift) as f64;
-        let sx = ((x as f64 + 0.5) / factor - 0.5).clamp(0.0, size.0.saturating_sub(1) as f64);
-        let sy = ((y as f64 + 0.5) / factor - 0.5).clamp(0.0, size.1.saturating_sub(1) as f64);
-        let x0 = sx.floor() as usize;
-        let y0 = sy.floor() as usize;
-        let x1 = (x0 + 1).min(size.0 - 1);
-        let y1 = (y0 + 1).min(size.1 - 1);
-        let dx = (sx - x0 as f64) as f32;
-        let dy = (sy - y0 as f64) as f32;
-        let row0 = image.row(y0);
-        let row1 = image.row(y1);
-        let top = row0[x0] * (1.0 - dx) + row0[x1] * dx;
-        let bottom = row1[x0] * (1.0 - dx) + row1[x1] * dx;
-        top * (1.0 - dy) + bottom * dy
-    } else if source_to_output_shift < 0 {
-        let factor = 1usize << (-source_to_output_shift) as u32;
-        let x0 = x * factor;
-        let y0 = y * factor;
-        let x1 = (x0 + factor).min(size.0);
-        let y1 = (y0 + factor).min(size.1);
-        let mut sum = 0.0;
-        let mut count = 0usize;
-        for sy in y0..y1 {
-            for &sample in &image.row(sy)[x0..x1] {
-                sum += sample;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            0.0
-        } else {
-            sum / count as f32
-        }
-    } else {
-        image.row(y)[x]
-    }
+    let physical_size = image.size();
+    let logical_width = logical_size(physical_size.0, group_dim, hshift);
+    let logical_height = logical_size(physical_size.1, group_dim, vshift);
+    let mut sum = 0.0;
+    for_axis_samples(y, source_to_output_shift_y, logical_height, |sy, wy| {
+        let storage_y = logical_to_storage(sy, group_dim, vshift).min(physical_size.1 - 1);
+        let row = image.row(storage_y);
+        for_axis_samples(x, source_to_output_shift_x, logical_width, |sx, wx| {
+            let storage_x = logical_to_storage(sx, group_dim, hshift).min(physical_size.0 - 1);
+            sum += row[storage_x] * wx * wy;
+        });
+    });
+    sum
 }
 
 impl Frame {
+    fn select_lf_frame_source(
+        &self,
+        first_slot: usize,
+        output_shift: usize,
+    ) -> Option<(&[Image<f32>; 3], usize, usize, [usize; 3], [usize; 3])> {
+        let mut slot = first_slot;
+        let mut selected = None;
+        while slot < self.decoder_state.lf_frames.len() {
+            if let Some(img) = self.decoder_state.lf_frames[slot].as_ref() {
+                let stored_shift = self.decoder_state.lf_frame_source_shifts[slot] as usize;
+                if stored_shift <= output_shift {
+                    selected = Some((
+                        img,
+                        stored_shift,
+                        self.decoder_state.lf_frame_group_dim[slot],
+                        self.decoder_state.lf_frame_hshift[slot].map(usize::from),
+                        self.decoder_state.lf_frame_vshift[slot].map(usize::from),
+                    ));
+                } else {
+                    break;
+                }
+            }
+            if !self.decoder_state.lf_frame_uses_next_level[slot] {
+                break;
+            }
+            slot += 1;
+        }
+        selected
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_lf_frame_rect(
         &self,
         color_type: JxlColorType,
         data_format: JxlDataFormat,
+        src: &[Image<f32>; 3],
         output_rect: Rect,
-        source_to_output_shift: i32,
+        source_shift: usize,
+        output_shift: usize,
+        group_dim: usize,
+        hshift: [usize; 3],
+        vshift: [usize; 3],
         orientation: Orientation,
         output_buffers: &mut [Option<OutputChannelRef>],
         output_color_info: &OutputColorInfo,
@@ -125,13 +186,6 @@ impl Frame {
             RowBuffer::new(DataTypeTag::F32, 0, 0, 0, len)?,
         ];
 
-        // At this point, we already verified that lf_frame or lf_frame_data are present.
-        let src = if self.header.frame_type == FrameType::RegularFrame {
-            self.decoder_state.lf_frames[0].as_ref().unwrap()
-        } else {
-            self.lf_frame_data.as_ref().unwrap()
-        };
-
         let off = RowBuffer::x0_offset::<f32>();
         for output_y in output_rect.origin.1..output_rect.end().1 {
             for output_x in output_rect.origin.0..output_rect.end().0 {
@@ -142,7 +196,13 @@ impl Frame {
                             &src[channel],
                             output_x,
                             output_y,
-                            source_to_output_shift,
+                            source_shift as i32 + hshift[channel] as i32
+                                - output_shift as i32,
+                            source_shift as i32 + vshift[channel] as i32
+                                - output_shift as i32,
+                            group_dim,
+                            hshift[channel],
+                            vshift[channel],
                         );
                 }
             }
@@ -183,31 +243,27 @@ impl Frame {
         output_profile: &JxlColorProfile,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
-        if self.header.needs_blending() {
+        if self.header.needs_blending()
+            || self.header.needs_extend(
+                self.decoder_state.file_header.codestream_image_size(),
+            )
+            || self.header.can_be_referenced
+            || self.header.has_patches()
+            || self.header.has_splines()
+            || self.header.has_noise()
+            || self.header.num_extra_channels != 0
+            || self.header.upsampling != 1
+        {
             return Ok(false);
         }
-        if !((self.header.has_lf_frame() && self.header.frame_type == FrameType::RegularFrame)
-            || (self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0))
+        if self.header.frame_type != FrameType::RegularFrame
+            && !(self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0)
         {
             return Ok(false);
         }
 
-        let output_color_info = OutputColorInfo::from_header(&self.decoder_state.file_header)?;
-
-        let Some(output_tf) = output_profile.transfer_function().map(|tf| {
-            TransferFunction::from_api_tf(
-                tf,
-                output_color_info.intensity_target,
-                output_color_info.luminances,
-            )
-        }) else {
-            return Ok(false);
-        };
-
         let image_metadata = &self.decoder_state.file_header.image_metadata;
         if !image_metadata.xyb_encoded || !image_metadata.extra_channel_info.is_empty() {
-            // We only render LF frames for XYB VarDCT images with no extra channels.
-            // TODO(veluca): we might want to relax this to "no alpha".
             return Ok(false);
         }
         let color_type = pixel_format.color_type;
@@ -220,34 +276,112 @@ impl Frame {
                 JxlColorType::Rgb | JxlColorType::Rgba | JxlColorType::Bgr | JxlColorType::Bgra,
             )
         {
-            // We only render color data, and only to 3- or 4- channel output buffers.
             return Ok(false);
         }
+
+        let output_color_info = OutputColorInfo::from_header(&self.decoder_state.file_header)?;
+        let Some(output_tf) = output_profile.transfer_function().map(|tf| {
+            TransferFunction::from_api_tf(
+                tf,
+                output_color_info.intensity_target,
+                output_color_info.luminances,
+            )
+        }) else {
+            return Ok(false);
+        };
+
         let full_size = self.decoder_state.file_header.codestream_image_size();
         let output_shift = self.decoder_state.output_downsampling_shift as usize;
         let target_size = (full_size.0.shrc(output_shift), full_size.1.shrc(output_shift));
-        let source_shift = if self.header.frame_type == FrameType::RegularFrame {
-            3
+        let frame_shift = 3 * self.header.lf_level as usize;
+        let own_lf_shift = frame_shift + 3;
+        let has_vardct_lf = self.header.encoding == Encoding::VarDCT;
+        let use_native_lf = has_vardct_lf && output_shift >= own_lf_shift;
+        let next_lf_shift = if has_vardct_lf {
+            own_lf_shift
         } else {
-            3 * self.header.lf_level as usize
+            frame_shift + 3
         };
-        let source_to_output_shift = source_shift as i32 - output_shift as i32;
+
+        let mut source_is_lf_image = false;
+        let mut source_uses_next_lf_frame = false;
+        let source: Option<(
+            &[Image<f32>; 3],
+            usize,
+            usize,
+            [usize; 3],
+            [usize; 3],
+        )>;
+
+        if self.header.frame_type == FrameType::RegularFrame {
+            if !self.header.has_lf_frame() {
+                // An ordinary VarDCT frame always has its own 1:8 LF image, even when
+                // the codestream does not contain a separate LFFrame.
+                if !use_native_lf {
+                    return Ok(false);
+                }
+                source_is_lf_image = true;
+                source = self.lf_image.as_ref().map(|img| {
+                    (
+                        img,
+                        own_lf_shift,
+                        self.header.group_dim(),
+                        std::array::from_fn(|c| self.header.hshift(c)),
+                        std::array::from_fn(|c| self.header.vshift(c)),
+                    )
+                });
+            } else {
+                source = self.select_lf_frame_source(self.header.lf_level as usize, output_shift);
+            }
+        } else if self.header.frame_type == FrameType::LFFrame {
+            if self.header.has_lf_frame() && output_shift >= next_lf_shift {
+                // A deeper LF frame is useful only once its native grid is no coarser
+                // than the requested output. For VarDCT this is the current frame's
+                // own 1:8 LF grid; for Modular it is the next complete LF-frame grid.
+                source = self.select_lf_frame_source(self.header.lf_level as usize, output_shift);
+                source_uses_next_lf_frame = true;
+            } else if use_native_lf {
+                // No deeper frame is needed (or available), so use this VarDCT frame's
+                // own LF coefficients directly.
+                source_is_lf_image = true;
+                source = self.lf_image.as_ref().map(|img| {
+                    (
+                        img,
+                        own_lf_shift,
+                        self.header.group_dim(),
+                        std::array::from_fn(|c| self.header.hshift(c)),
+                        std::array::from_fn(|c| self.header.vshift(c)),
+                    )
+                });
+            } else {
+                // Modular LF frames have no separate VarDCT LF image. Their complete
+                // native frame grid is the source; it is already reduced by lf_level.
+                source = self
+                    .lf_frame_data
+                    .as_ref()
+                    .map(|img| (img, frame_shift, 0, [0; 3], [0; 3]));
+            }
+        } else {
+            return Ok(false);
+        }
+
+        let Some((src, source_shift, group_dim, hshift, vshift)) = source else {
+            return Ok(false);
+        };
+        // Never enlarge a lower-resolution LF source to satisfy a finer output request.
+        // Wait for a frame whose native grid is at least as detailed as the requested grid.
+        if source_shift > output_shift {
+            return Ok(false);
+        }
 
         let groups = std::mem::take(&mut self.lf_preview_dirty_groups);
         if groups.is_empty() {
             return Ok(false);
         }
-        self.decoder_state.lf_frame_was_rendered = true;
+        let region_shift = frame_shift as i32 - output_shift as i32;
         let regions_storage: Vec<Rect> = groups
             .into_iter()
-            .map(|g| {
-                let rect = self.header.group_rect(g);
-                if self.header.frame_type == FrameType::RegularFrame {
-                    scale_rect(rect, -3)
-                } else {
-                    rect
-                }
-            })
+            .map(|g| scale_rect(self.header.group_rect(g), region_shift).clip(target_size))
             .collect();
         let regions = &regions_storage[..];
 
@@ -267,12 +401,7 @@ impl Frame {
         let mut bufs = [Some(JxlOutputBuffer::reborrow(&mut output_buffers[0]))];
         let bufs = BufferSplitter::new(&mut bufs);
         parallel_runner.run_ordered(regions.len(), None, &|i| {
-            let source_rect = regions[i].clip(if self.header.frame_type == FrameType::RegularFrame {
-                self.decoder_state.lf_frames[0].as_ref().unwrap()[0].size()
-            } else {
-                self.lf_frame_data.as_ref().unwrap()[0].size()
-            });
-            let output_rect = scale_rect(source_rect, source_to_output_shift).clip(target_size);
+            let output_rect = regions[i];
             if output_rect.size.0 == 0 || output_rect.size.1 == 0 {
                 return Ok(());
             }
@@ -287,8 +416,13 @@ impl Frame {
             self.render_lf_frame_rect(
                 color_type,
                 data_format,
+                src,
                 output_rect,
-                source_to_output_shift,
+                source_shift,
+                output_shift,
+                group_dim,
+                hshift,
+                vshift,
                 orientation,
                 &mut bufs,
                 &output_color_info,
@@ -296,6 +430,21 @@ impl Frame {
             )
         })?;
 
-        Ok(!regions.is_empty())
+        let rendered = regions.iter().any(|r| r.size.0 != 0 && r.size.1 != 0);
+        let max_needed_passes = self.max_needed_passes();
+        let required_passes_complete = max_needed_passes == 0
+            || ((0..max_needed_passes).all(|pass| {
+                self.group_status.remaining_groups_per_pass[pass] == 0
+            }) && (self.header.encoding != Encoding::VarDCT
+                || self.group_status.incomplete_groups == 0));
+        self.decoder_state.lf_preview_is_final =
+            rendered && source_shift <= output_shift && required_passes_complete;
+        self.decoder_state.lf_frame_was_rendered = self.decoder_state.lf_preview_is_final;
+        self.lf_preview_replaces_vardct = rendered
+            && self.header.encoding == Encoding::VarDCT
+            && self.downsampling_shift_for_current_frame() >= 3;
+        self.lf_preview_source_is_lf_image = source_is_lf_image;
+        self.lf_preview_source_uses_next_lf_frame = source_uses_next_lf_frame;
+        Ok(rendered)
     }
 }
