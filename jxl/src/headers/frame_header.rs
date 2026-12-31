@@ -104,15 +104,15 @@ impl Passes {
         unreachable!()
     }
 
-    pub fn downsampling_bracket(&self, pass: usize) -> (usize, usize) {
-        let (min_shift, max_shift, is_end, _) = self.bracket(pass);
-        if is_end && min_shift < max_shift {
-            (min_shift as usize, (max_shift - 1) as usize)
-        } else {
-            (1, 0)
-        }
+    /// Whether the pass table explicitly advertises a reconstruction suitable for
+    /// output downsampling by `target_ds`. The matching milestone may be the final pass.
+    pub fn supports_downsampling(&self, target_ds: usize) -> bool {
+        self.downsample
+            .iter()
+            .any(|&downsample| downsample as usize <= target_ds)
     }
 
+    /// Number of HF passes required to support output downsampling by `target_ds`.
     pub fn num_passes_for_downsampling(&self, target_ds: usize) -> usize {
         if target_ds <= 1 {
             return self.num_passes as usize;
@@ -120,10 +120,19 @@ impl Passes {
         self.downsample
             .iter()
             .zip(self.last_pass.iter())
-            .filter(|&(&ds, _)| ds as usize <= target_ds)
+            .filter(|&(&downsample, _)| downsample as usize <= target_ds)
             .map(|(_, &last_pass)| (last_pass as usize + 1).min(self.num_passes as usize))
             .min()
             .unwrap_or(self.num_passes as usize)
+    }
+
+    pub fn downsampling_bracket(&self, pass: usize) -> (usize, usize) {
+        let (min_shift, max_shift, is_end, _) = self.bracket(pass);
+        if is_end && min_shift < max_shift {
+            (min_shift as usize, (max_shift - 1) as usize)
+        } else {
+            (1, 0)
+        }
     }
 
     /// Returns the progressive status reached when HF pass `pass` (in `0..num_passes`)
@@ -511,10 +520,6 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    pub fn has_crop(&self) -> bool {
-        self.have_crop
-    }
-
     pub fn log_group_dim(&self) -> usize {
         (GROUP_DIM.ilog2() - 1 + self.group_size_shift) as usize
     }
@@ -547,6 +552,10 @@ impl FrameHeader {
     pub fn duration(&self, animation: &Animation) -> f64 {
         (self.duration as f64) * 1000.0 * (animation.tps_denominator as f64)
             / (animation.tps_numerator as f64)
+    }
+
+    pub fn has_crop(&self) -> bool {
+        self.have_crop
     }
 
     pub fn has_patches(&self) -> bool {

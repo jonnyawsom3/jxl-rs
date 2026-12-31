@@ -244,6 +244,9 @@ impl Frame {
         output_profile: &JxlColorProfile,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
+        if self.skip_output {
+            return Ok(false);
+        }
         if !do_flush && groups.is_empty() {
             // Nothing to do.
             return Ok(false);
@@ -329,10 +332,14 @@ impl Frame {
         for (group, passes) in groups.iter() {
             self.group_status.need_vardct_flush.insert(*group);
             self.group_status.need_modular_flush.insert(*group);
-            let all_needed_done =
-                max_passes == 0 || passes.last().is_some_and(|x| x.0 + 1 >= max_passes);
+            let all_needed_done = max_passes == 0
+                || passes.last().is_some_and(|(pass, _)| pass + 1 >= max_passes);
             if self.header.encoding == Encoding::VarDCT {
-                let status = if all_needed_done {
+                let status = if max_passes == 0
+                    || passes
+                        .last()
+                        .is_some_and(|x| x.0 + 1 >= max_passes)
+                {
                     DataStatus::Final
                 } else {
                     DataStatus::Partial
@@ -353,7 +360,7 @@ impl Frame {
                             }
                         } else if self.header.frame_type == FrameType::LFFrame
                             && self.header.lf_level > 0
-                            && *pass + 1 == self.header.passes.num_passes as usize
+                            && *pass + 1 == max_passes
                         {
                             self.group_status.progressive_status =
                                 Some(JxlProgressiveStatus::Pass8x);
@@ -400,7 +407,9 @@ impl Frame {
             Encoding::Modular => modular_global.has_decoded_data(),
         };
 
-        // Groups outside the requested crop do not need to be passed to the render pipeline.
+        // Groups outside the cropped output are complete from the renderer's point of
+        // view. Mark them as such so the simple pipeline does not wait for buffers that
+        // will intentionally never be supplied.
         let has_cross_group_deps = modular_global.has_cross_group_deps();
         for g in 0..self.header.num_groups() {
             if !Self::needed_hf_group_with(
@@ -416,7 +425,8 @@ impl Frame {
             }
         }
 
-        // If section0 data is dirty, re-render every group that intersects the crop and its halo.
+        // If section0 data is dirty, re-render only groups that can contribute to the
+        // cropped output (including the dependency halo calculated by needed_hf_group).
         if !self.section0_render_up_to_date && has_decoded_data {
             self.section0_render_up_to_date = true;
             for g in 0..self.header.num_groups() {
@@ -621,10 +631,19 @@ impl Frame {
             .validate_state_after_transforms();
 
         let regions = buffer_splitter.into_changed_regions();
-        let rendered = !regions.is_empty() && self.header.frame_type == FrameType::RegularFrame;
+        let rendered = !regions.is_empty()
+            && (self.header.frame_type == FrameType::RegularFrame || self.direct_lf_output);
 
         self.reference_frame_data = reference_frame_data;
         self.lf_frame_data = lf_frame_data;
+
+        if self.direct_lf_output {
+            if rendered && api_buffers.is_some() && self.group_status.incomplete_groups == 0 {
+                self.decoder_state.lf_frame_was_rendered = true;
+                self.decoder_state.direct_output_lf_level = Some(self.header.lf_level);
+            }
+            return Ok(rendered);
+        }
 
         if self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0 {
             let (gsx, gsy) = self.header.size_groups();
@@ -686,37 +705,39 @@ impl Frame {
         pixel_format: &JxlPixelFormat,
         output_profile: &JxlColorProfile,
         buffer_recycler: Arc<crate::image::BufferRecycler>,
+        direct_lf_output: bool,
     ) -> Result<Box<T>> {
         let upsampling_shift = frame_header.upsampling.ilog2();
-        let effective_upsampling = Self::effective_upsampling_div(frame_header, decoder_state);
-        let local_shift = (decoder_state.output_downsampling_shift as usize)
-            .saturating_sub(3 * frame_header.lf_level as usize);
-        let rem_shift = local_shift.saturating_sub(effective_upsampling.ilog2() as usize);
-        let skip_filters = Self::is_leaf_frame(frame_header) && rem_shift > 0;
-        // Keep the pipeline in full-resolution frame coordinates. The decoder's input
-        // buffers already carry their upsampling shift, and the pipeline accounts for it
-        // when downsampling the requested output.
-        let pipeline_size = frame_header.size_upsampled();
-        let pipeline_upsampling_shift = upsampling_shift as usize;
         let needs_full_resolution_save = frame_header.needs_full_resolution_save();
         let needs_full_resolution_blending =
             frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
 
-        // Holds how many downsampling levels are applied when the frame features are rendered.
-        let feature_rendering_shift = frame_header.feature_rendering_shift(
-            upsampling_shift,
-            decoder_state.output_downsampling_shift,
-            decoder_state.extra_channel_info(),
-        );
-        let can_render_features = feature_rendering_shift == upsampling_shift;
-
-        // Skip output downsampling if the frame is saved before blending, and it is not visible.
-        let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
+        // A directly rendered LF frame is already at `lf_level` scale. Apply only the
+        // remaining requested shift instead of expanding it to 1:8/1:64 and reducing it again.
+        let local_output_shift = decoder_state
+            .output_downsampling_shift
+            .saturating_sub(3 * frame_header.lf_level as u32);
+        let output_shift = if direct_lf_output {
+            local_output_shift
+        } else if needs_full_resolution_save && !frame_header.is_visible() {
             0
         } else {
             decoder_state.output_downsampling_shift
         };
-        let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
+        // Holds how many downsampling levels are applied when the frame features are rendered.
+        let feature_rendering_shift = if direct_lf_output {
+            output_shift.max(upsampling_shift)
+        } else {
+            frame_header.feature_rendering_shift(
+                upsampling_shift,
+                decoder_state.output_downsampling_shift,
+                decoder_state.extra_channel_info(),
+            )
+        };
+        let can_render_features = feature_rendering_shift == upsampling_shift;
+        let intermediate_shift = if direct_lf_output {
+            output_shift
+        } else if needs_full_resolution_save || needs_full_resolution_blending {
             0
         } else {
             output_shift
@@ -775,8 +796,8 @@ impl Frame {
         channel_output_downsamples.extend(std::iter::repeat_n(0, num_temp_channels));
         let mut pipeline = RenderPipelineBuilder::<T>::new(
             &channel_types,
-            pipeline_size,
-            pipeline_upsampling_shift,
+            frame_header.size_upsampled(),
+            upsampling_shift as usize,
             frame_header.log_group_dim(),
             buffer_recycler,
         )
@@ -833,7 +854,7 @@ impl Frame {
         }
 
         let filters = &frame_header.restoration_filter;
-        if filters.gab && can_render_features && !skip_filters {
+        if filters.gab && can_render_features {
             pipeline = pipeline.add_inout_stage(GaborishStage::new(
                 [
                     filters.gab_x_weight1,
@@ -849,7 +870,7 @@ impl Frame {
         }
 
         let rf = &frame_header.restoration_filter;
-        if rf.epf_iters >= 3 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 3 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf0Stage::new(
                 rf.epf_pass0_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -857,7 +878,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 1 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 1 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf1Stage::new(
                 1.0,
                 rf.epf_border_sad_mul,
@@ -865,7 +886,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 2 && can_render_features && !skip_filters {
+        if rf.epf_iters >= 2 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf2Stage::new(
                 rf.epf_pass2_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -948,7 +969,7 @@ impl Frame {
 
         assert!(frame_header.lf_level == 0 || !frame_header.can_be_referenced);
 
-        if frame_header.lf_level != 0 {
+        if frame_header.lf_level != 0 && !direct_lf_output {
             for i in 0..3 {
                 pipeline = pipeline.add_save_stage(
                     &[i],
@@ -1055,7 +1076,7 @@ impl Frame {
             }
         }
 
-        if !frame_header.is_visible() {
+        if !frame_header.is_visible() && !direct_lf_output {
             return pipeline.build();
         }
 
@@ -1246,6 +1267,7 @@ impl Frame {
                 pixel_format,
                 output_profile,
                 self.buffer_recycler.clone(),
+                self.direct_lf_output,
             )? as Box<dyn std::any::Any + Send + Sync>
         } else {
             Self::build_render_pipeline::<LowMemoryRenderPipeline>(
@@ -1260,6 +1282,7 @@ impl Frame {
                 pixel_format,
                 output_profile,
                 self.buffer_recycler.clone(),
+                self.direct_lf_output,
             )? as Box<dyn std::any::Any + Send + Sync>
         };
         #[cfg(not(test))]
@@ -1275,6 +1298,7 @@ impl Frame {
             pixel_format,
             output_profile,
             self.buffer_recycler.clone(),
+            self.direct_lf_output,
         )?;
         self.render_pipeline = Some(render_pipeline);
         self.section0_render_up_to_date = false;

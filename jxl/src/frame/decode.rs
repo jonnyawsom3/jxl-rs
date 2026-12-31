@@ -44,57 +44,6 @@ use crate::util::sync::{Arc, Mutex};
 use crate::util::tracing_wrappers::*;
 use crate::util::{CeilLog2, SharedSnapshot, ShiftRightCeil, Xorshift128Plus, mirror};
 
-// Copies the LF samples corresponding to a full-resolution group without running
-// the 8x LF upsampling filter. The render pipeline can consume these buffers directly
-// when the requested output resolution is the same as (or lower than) this LF level.
-fn copy_lf_group_native(
-    group: usize,
-    pixels: &mut [Image<f32>; 3],
-    lf_image: &[Image<f32>; 3],
-    header: &FrameHeader,
-    lf_level: usize,
-) {
-    let group_dim = header.group_dim();
-    let lf_group_dim = group_dim >> (3 * lf_level);
-    let (width_groups, _) = header.size_groups();
-    let gx = group % width_groups;
-    let gy = group / width_groups;
-
-    for c in 0..3 {
-        let lf_img = &lf_image[c];
-        let out_img = &mut pixels[c];
-        let (out_width, out_height) = out_img.size();
-        let (lf_image_width, lf_image_height) = lf_img.size();
-        let hs = header.hshift(c);
-        let vs = header.vshift(c);
-
-        let lf_group_dim_x = lf_group_dim >> hs;
-        let lf_group_dim_y = lf_group_dim >> vs;
-        let lf_x0 = gx * lf_group_dim_x;
-        let lf_y0 = gy * lf_group_dim_y;
-        let lf_width = lf_image_width.shrc(hs);
-        let lf_height = lf_image_height.shrc(vs);
-        let lf_x1 = (lf_x0 + lf_group_dim_x).min(lf_width);
-        let lf_y1 = (lf_y0 + lf_group_dim_y).min(lf_height);
-        let num_blocks = (lf_x1 - lf_x0).min(out_width);
-        let num_rows = (lf_y1 - lf_y0).min(out_height);
-
-        // LF images store subsampled channels in group-sized tiles. Preserve the same
-        // storage mapping used by upsample_lf_group, but copy the samples verbatim.
-        let lfg_dim_x = group_dim >> hs;
-        let lfg_dim_y = group_dim >> vs;
-        let to_storage_x = |x: usize| (x / lfg_dim_x) * group_dim + (x % lfg_dim_x);
-        let to_storage_y = |y: usize| (y / lfg_dim_y) * group_dim + (y % lfg_dim_y);
-        let phys_x0 = to_storage_x(lf_x0);
-
-        for y in 0..num_rows {
-            let src_row = lf_img.row(to_storage_y(lf_y0 + y));
-            out_img.row_mut(y)[..num_blocks]
-                .copy_from_slice(&src_row[phys_x0..phys_x0 + num_blocks]);
-        }
-    }
-}
-
 fn upsample_lf_group(
     group: usize,
     pixels: &mut [Image<f32>; 3],
@@ -253,10 +202,11 @@ impl Frame {
         mut decoder_state: Box<DecoderState>,
         frame_counters: (usize, usize),
         buffer_recycler: Arc<BufferRecycler>,
+        pixel_format: &JxlPixelFormat,
     ) -> Result<Box<Self>> {
-        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level > 0 {
-            decoder_state.lf_frame_was_rendered = false;
-        }
+        let direct_lf_output =
+            Self::can_direct_lf_output(&frame_header, &decoder_state, pixel_format);
+        let skip_output = Self::direct_lf_output_satisfied(&frame_header, &decoder_state);
         let image_metadata = &decoder_state.file_header.image_metadata;
         let is_gray = !frame_header.do_ycbcr
             && !image_metadata.xyb_encoded
@@ -264,12 +214,13 @@ impl Frame {
         let color_channels = if is_gray { 1 } else { 3 };
         let size_blocks = frame_header.size_blocks();
         let lf_image = if frame_header.has_lf_frame() {
-            if !decoder_state.lf_frames[frame_header.lf_level as usize]
-                .as_ref()
-                .is_some_and(|lf| {
-                    lf.iter()
-                        .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
-                })
+            if !skip_output
+                && !decoder_state.lf_frames[frame_header.lf_level as usize]
+                    .as_ref()
+                    .is_some_and(|lf| {
+                        lf.iter()
+                            .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
+                    })
             {
                 return Err(Error::NoLfFrame(frame_header.lf_level));
             }
@@ -324,7 +275,7 @@ impl Frame {
             None
         };
 
-        let lf_frame_data = if frame_header.lf_level != 0 {
+        let lf_frame_data = if frame_header.lf_level != 0 && !direct_lf_output && !skip_output {
             Some(
                 (0..3)
                     .map(|_| Image::new(frame_header.size_upsampled()))
@@ -354,6 +305,8 @@ impl Frame {
             render_pipeline: None,
             reference_frame_data,
             lf_frame_data,
+            direct_lf_output,
+            skip_output,
             section0_render_up_to_date: false,
             lf_finalized: false,
             patches: Arc::new(SharedSnapshot::new(PatchesDictionary::new(
@@ -566,6 +519,9 @@ impl Frame {
         hf_meta_splitter: Option<&HfMetaSplitter>,
         need_hf_meta: bool,
     ) -> Result<()> {
+        if Frame::direct_lf_output_satisfied(header, decoder_state) {
+            return Ok(());
+        }
         debug!(section_size = br.total_bits_available());
         let r = header.lf_group_rect(group);
         let cr = Rect {
@@ -711,8 +667,7 @@ impl Frame {
             let use_i16 = max_coeff_mag <= i16::MAX as u64;
             // Since the render pipeline keeps finalized channels, we only need to store
             // HF coefficients across calls if passes are decoded incrementally.
-            let max_needed_passes = self.max_needed_passes();
-            let hf_coefficients = if max_needed_passes <= 1 {
+            let hf_coefficients = if passes.len() <= 1 {
                 vec![]
             } else {
                 (0..self.header.num_groups())
@@ -834,7 +789,7 @@ impl Frame {
 
         // Render VarDCT if we are decoding the last pass, or if we are requesting an eager
         // render.
-        let render_vardct = complete || force_render;
+        let render_vardct = complete || force_render || self.max_needed_passes() == 0;
 
         if render_vardct && !complete {
             assert!(self.allow_rendering_before_last_pass());
@@ -860,36 +815,10 @@ impl Frame {
 
         let lf_global = self.lf_global.as_ref().unwrap();
         let upsampling_shift = self.header.upsampling.ilog2() as usize;
-        let direct_lf_level = if self.header.frame_type == FrameType::RegularFrame
-            && Self::is_leaf_frame(&self.header)
-            && self.header.lf_level == 0
-            && self.header.has_lf_frame()
-            && self.header.upsampling == 1
-            && !self.header.has_crop()
-            && !self.header.needs_blending()
-            && !self.header.has_patches()
-            && !self.header.has_splines()
-            && !self.header.has_noise()
-            && self.max_needed_passes() == 0
-        {
-            // Use the coarsest available LF frame that does not exceed the
-            // requested output scale. This avoids upsampling LF1 to full
-            // resolution only to downsample it again for 1:8, 1:16, or 1:32,
-            // and uses LF2 directly for 1:64 when it is available.
-            let requested_lf_level =
-                (self.decoder_state.output_downsampling_shift as usize / 3)
-                    .min(self.decoder_state.lf_frames.len());
-            (1..=requested_lf_level)
-                .rev()
-                .find(|&level| self.decoder_state.lf_frames[level - 1].is_some())
-        } else {
-            None
-        };
-        let source_lf_shift = direct_lf_level.unwrap_or(0) * 3;
         let decoded_shifts: [_; 3] = std::array::from_fn(|c| {
             (
-                source_lf_shift + upsampling_shift + self.header.hshift(c),
-                source_lf_shift + upsampling_shift + self.header.vshift(c),
+                upsampling_shift + self.header.hshift(c),
+                upsampling_shift + self.header.vshift(c),
             )
         });
         let decoded_buffer = |c: usize| {
@@ -913,9 +842,7 @@ impl Frame {
         };
         let hf_meta = self.hf_meta.as_ref().unwrap();
 
-        let lf_image: &[Image<f32>; 3] = if let Some(level) = direct_lf_level {
-            self.decoder_state.lf_frames[level - 1].as_ref().unwrap()
-        } else if self.header.has_lf_frame() {
+        let lf_image: &[Image<f32>; 3] = if self.header.has_lf_frame() {
             self.decoder_state.lf_frames[self.header.lf_level as usize]
                 .as_ref()
                 .unwrap()
@@ -924,20 +851,7 @@ impl Frame {
         };
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
-        let use_lf_upsample = self.group_status.channel_status[group][0] == DataStatus::Zero;
-        if render_vardct && let Some(level) = direct_lf_level {
-            info!(
-                "Using native 1:{} LF samples for group {group}",
-                1usize << (3 * level)
-            );
-            copy_lf_group_native(
-                group,
-                pixels.as_mut().unwrap(),
-                lf_image,
-                &self.header,
-                level,
-            );
-        } else if use_lf_upsample && render_vardct {
+        if self.group_status.channel_status[group][0] == DataStatus::Zero && render_vardct {
             info!("Upsampling LF for group {group}");
             upsample_lf_group(
                 group,
@@ -987,19 +901,22 @@ impl Frame {
         buffer_splitter: &BufferSplitter,
         force_render: bool,
     ) -> Result<()> {
-        let max_passes = self.max_needed_passes();
         if passes.is_empty() {
-            assert!(force_render || max_passes == 0);
+            assert!(force_render || self.max_needed_passes() == 0);
         }
 
         self.decode_and_render_varct_and_noise(group, passes, buffer_splitter, force_render)?;
 
         let lf_global = self.lf_global.as_ref().unwrap();
+        let max_passes = self.max_needed_passes();
+        let all_needed_passes_decoded = max_passes == 0
+            || passes
+                .last()
+                .is_some_and(|(pass, _)| pass + 1 >= max_passes);
         let has_skipped_hf = lf_global.modular_global.has_skipped_hf_channels();
-        let all_needed_done = max_passes == 0
-            || passes.last().is_some_and(|x| x.0 + 1 >= max_passes);
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
-            let complete = complete || (!force_render && has_skipped_hf && all_needed_done);
+            let complete = complete
+                || (!force_render && has_skipped_hf && all_needed_passes_decoded);
             self.set_modular_render_input(
                 chan,
                 group,

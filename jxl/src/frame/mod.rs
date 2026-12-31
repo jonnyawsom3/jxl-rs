@@ -12,7 +12,10 @@ use modular::{FullModularImage, ModularStorage, Tree};
 use quant_weights::DequantMatrices;
 use quantizer::{LfQuantFactors, QuantizerParams};
 
-use crate::api::{AlphaMode, JxlDecoderOptions, JxlParallelRunner, JxlProgressiveStatus};
+use crate::api::{
+    AlphaMode, JxlColorType, JxlDecoderOptions, JxlParallelRunner, JxlPixelFormat,
+    JxlProgressiveStatus,
+};
 use crate::entropy_coding::decode::Histograms;
 use crate::error::Result;
 use crate::features::epf::SigmaSource;
@@ -133,16 +136,17 @@ pub struct DecoderState {
     pub alpha_mode: AlphaMode,
     pub adjust_orientation: bool,
     pub output_downsampling_shift: u32,
-    // The crop region in unoriented image coordinates, before downsampling.
+    // Crop region in unoriented image coordinates, before downsampling.
     pub output_crop_region: Rect,
     // This rect is already unoriented and downsampled.
     pub output_viewport: Rect,
     pub level5_limits: bool,
     pub sample_limit: Option<usize>,
-    // Whether the latest LF frame was fully rendered.
+    // Whether the latest level 1 LF frame was fully rendered.
     // If this is set to `true`, early flushing in the main frame
     // (before HF is available) will do nothing.
     pub lf_frame_was_rendered: bool,
+    pub direct_output_lf_level: Option<u32>,
 }
 
 impl DecoderState {
@@ -195,6 +199,7 @@ impl DecoderState {
             level5_limits,
             sample_limit: options.sample_limit,
             lf_frame_was_rendered: false,
+            direct_output_lf_level: None,
         })
     }
 
@@ -365,6 +370,10 @@ pub struct Frame {
     render_pipeline: Option<Box<crate::render::LowMemoryRenderPipeline>>,
     reference_frame_data: Option<Vec<Image<f32>>>,
     lf_frame_data: Option<[Image<f32>; 3]>,
+    // This LF frame is the requested output resolution; render its HF passes directly.
+    direct_lf_output: bool,
+    // A coarser LF frame already wrote the requested output; skip this frame's rendering.
+    skip_output: bool,
     section0_render_up_to_date: bool,
     /// All LF groups are decoded and `finalize_lf` has run, so the LF can be rendered.
     lf_finalized: bool,
@@ -385,16 +394,80 @@ pub struct Frame {
 }
 
 impl Frame {
-    // Crop-group pruning and final-frame filter decisions are only safe on the
-    // final level-0 frame, not on intermediate LF frames.
+    // Crop-group pruning and final-frame filter decisions are only safe on the final
+    // level-0 frame, not on intermediate LF frames.
     pub fn is_leaf_frame(header: &FrameHeader) -> bool {
         !header.can_be_referenced && header.lf_level == 0
     }
 
-    // Pass and squeeze pruning is relative to each frame's own LF level, so it
-    // also applies to non-referenceable secondary LF frames.
+    // Pass and squeeze pruning is relative to each frame's own LF level, so it also
+    // applies to non-referenceable secondary LF frames.
     fn can_skip_downsampling_data(header: &FrameHeader) -> bool {
         !header.can_be_referenced
+    }
+
+    /// Whether this LF frame can render the requested output directly at its native LF scale.
+    /// For shifts 4 and 5, the level-1 (1:8) VarDCT LF frame is selected only when its Passes
+    /// table advertises a 1:32 or 1:16 milestone. Otherwise the stored 1:8 LF image is used by
+    /// the regular frame as a fallback. Shift 6 can use the level-2 (1:64) LF frame directly.
+    pub fn can_direct_lf_output(
+        header: &FrameHeader,
+        decoder_state: &DecoderState,
+        pixel_format: &JxlPixelFormat,
+    ) -> bool {
+        let shift = decoder_state.output_downsampling_shift as usize;
+        let requested_lf_level = shift / 3;
+        let local_shift = shift.saturating_sub(3 * requested_lf_level);
+        let has_matching_passes = if requested_lf_level == 1
+            && header.encoding == Encoding::VarDCT
+            && local_shift > 0
+        {
+            header
+                .passes
+                .supports_downsampling(1usize << local_shift)
+        } else {
+            true
+        };
+        let color_supported = matches!(
+            pixel_format.color_type,
+            JxlColorType::Rgb | JxlColorType::Rgba | JxlColorType::Bgr | JxlColorType::Bgra
+        );
+        shift >= 4
+            && requested_lf_level > 0
+            && header.frame_type == FrameType::LFFrame
+            && header.lf_level as usize == requested_lf_level
+            && has_matching_passes
+            && !header.can_be_referenced
+            && !header.has_crop()
+            && !header.needs_blending()
+            && !header.has_patches()
+            && !header.has_splines()
+            && !header.has_noise()
+            && header.num_extra_channels == 0
+            && decoder_state.file_header.image_metadata.xyb_encoded
+            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty()
+            && decoder_state.direct_output_lf_level.is_none()
+            && pixel_format.color_data_format.is_some()
+            && pixel_format.extra_channel_format.is_empty()
+            && color_supported
+    }
+
+    /// Lower-resolution LF frames and the main frame are redundant once a suitable LF frame
+    /// has already written the requested output directly.
+    pub fn direct_lf_output_satisfied(
+        header: &FrameHeader,
+        decoder_state: &DecoderState,
+    ) -> bool {
+        let Some(rendered_level) = decoder_state.direct_output_lf_level else {
+            return false;
+        };
+        !header.can_be_referenced
+            && ((header.frame_type == FrameType::RegularFrame && header.has_lf_frame())
+                || (header.frame_type == FrameType::LFFrame && header.lf_level < rendered_level))
+    }
+
+    pub fn should_skip_output(&self) -> bool {
+        self.skip_output
     }
 
     fn local_downsampling_shift(header: &FrameHeader, decoder_state: &DecoderState) -> usize {
@@ -407,7 +480,6 @@ impl Frame {
         decoder_state: &DecoderState,
     ) -> usize {
         if !Self::is_leaf_frame(header)
-            || header.lf_level != 0
             || header.has_crop()
             || header.needs_blending()
             || header.has_patches()
@@ -425,10 +497,10 @@ impl Frame {
 
         let u = header.upsampling as usize;
         let crop = decoder_state.output_crop_region;
-        if !crop.origin.0.is_multiple_of(u)
-            || !crop.origin.1.is_multiple_of(u)
-            || !crop.size.0.is_multiple_of(u)
-            || !crop.size.1.is_multiple_of(u)
+        if crop.origin.0 % u != 0
+            || crop.origin.1 % u != 0
+            || crop.size.0 % u != 0
+            || crop.size.1 % u != 0
         {
             return 1;
         }
@@ -437,7 +509,12 @@ impl Frame {
 
     pub fn max_needed_passes(&self) -> usize {
         let num_passes = self.header.passes.num_passes as usize;
-        if !Self::can_skip_downsampling_data(&self.header) {
+        if !Self::can_skip_downsampling_data(&self.header)
+            || (self.header.frame_type == FrameType::LFFrame && !self.direct_lf_output)
+        {
+            // An LF frame that will be stored for a later frame must be complete. Only a
+            // directly rendered LF frame may stop at one of its advertised downsampling
+            // milestones; otherwise the later frame needs the full LF reconstruction.
             return num_passes;
         }
 
@@ -453,35 +530,32 @@ impl Frame {
             return num_passes;
         }
         let rem_ds = 1usize << rem_shift;
+        let required_passes = self.header.passes.num_passes_for_downsampling(rem_ds);
 
         if self.header.encoding == Encoding::VarDCT {
-            // At an 8x output scale, the first HF pass may still carry the
-            // 8x contribution when there is no separate 8x LF frame. Only
-            // omit it when that LF frame is the source for this scale. For
-            // coarser output, the current LF image already contains all data
-            // that can survive the requested downsampling.
-            let vardct_passes = if rem_shift > 3
-                || (rem_shift == 3 && self.has_separate_8x_lf())
-            {
-                0
-            } else {
-                self.header.passes.num_passes_for_downsampling(rem_ds)
-            };
-            if self.header.num_extra_channels > 0 {
-                vardct_passes.max(num_passes)
-            } else {
-                vardct_passes
-            }
-        } else {
-            self.lf_global
+            // VarDCT coefficient passes and Modular metadata sections share the
+            // frame's pass indices. Keep whichever stream needs the longer prefix.
+            // Extra channels can depend on every declared pass.
+            let modular_passes = self
+                .lf_global
                 .as_ref()
                 .map(|lfg| {
                     (0..num_passes)
                         .rev()
-                        .find(|&p| !lfg.modular_global.hf_pass_is_empty(p))
-                        .map_or(0, |p| p + 1)
+                        .find(|&pass| !lfg.modular_global.hf_pass_is_empty(pass))
+                        .map_or(0, |pass| pass + 1)
                 })
-                .unwrap_or(num_passes)
+                .unwrap_or(num_passes);
+            let vardct_passes = if self.header.num_extra_channels > 0 {
+                num_passes
+            } else {
+                required_passes
+            };
+            vardct_passes.max(modular_passes)
+        } else {
+            // Modular progressive passes use the same downsampling milestones.
+            // Squeeze-pruned empty sections do not renumber later pass indices.
+            required_passes
         }
     }
 
@@ -583,8 +657,7 @@ impl Frame {
     }
 
     fn has_separate_8x_lf(&self) -> bool {
-        self.header.has_lf_frame()
-            && self.header.num_toc_entries() > 1
+        self.header.num_toc_entries() > 1
             && !(0..self.header.passes.num_passes as usize)
                 .any(|p| self.header.passes.pass_status(p) == Some(JxlProgressiveStatus::Pass8x))
     }
@@ -742,6 +815,9 @@ impl Frame {
 
         if self.header.lf_level != 0 {
             self.decoder_state.lf_frames[(self.header.lf_level - 1) as usize] = self.lf_frame_data;
+        }
+        if self.header.frame_type == FrameType::RegularFrame {
+            self.decoder_state.direct_output_lf_level = None;
         }
         Ok(self.decoder_state)
     }
