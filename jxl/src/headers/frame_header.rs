@@ -512,6 +512,10 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub fn has_crop(&self) -> bool {
+        self.have_crop
+    }
+
     pub fn log_group_dim(&self) -> usize {
         (GROUP_DIM.ilog2() - 1 + self.group_size_shift) as usize
     }

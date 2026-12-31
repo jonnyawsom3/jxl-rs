@@ -27,6 +27,8 @@ enum ProcessMode {
     Process,
     // Frame is an internal frame that is not shown to the user.
     SkipOutput,
+    // Render this internal LF frame to the requested downsampled output, without notifying the user.
+    PreviewOutput,
     // Frame is skipped entirely; whether the user is notified
     // depends on the argument.
     Skip(bool),
@@ -35,6 +37,10 @@ enum ProcessMode {
 impl ProcessMode {
     fn notify_user(&self) -> bool {
         *self == ProcessMode::Process || *self == ProcessMode::Skip(true)
+    }
+
+    fn renders_to_output(&self) -> bool {
+        matches!(self, ProcessMode::Process | ProcessMode::PreviewOutput)
     }
 }
 
@@ -444,11 +450,6 @@ impl CodestreamParser {
                         self.frames_decoded += 1;
                     }
 
-                    self.state = ParserState::Sections {
-                        is_preview,
-                        process_mode,
-                    };
-
                     // Record frame for seeking purposes
                     if !is_preview {
                         self.frame_scan_info.record(
@@ -456,6 +457,38 @@ impl CodestreamParser {
                             &self.image_info.file_header().image_metadata.animation,
                         );
                     }
+
+                    // For reduced-resolution output, render the LF frame at the matching
+                    // native scale. Finer frames reference that LF frame and must not replace
+                    // the requested result with their own LFGlobal/LfGroup data.
+                    let requested_lf_level = (self.downsampling_shift / 3) as usize;
+                    if !is_preview
+                        && self.visible_frames_to_skip.is_none()
+                        && !decode_options.scan_frames_only
+                        && requested_lf_level > 0
+                        && self.frame_scan_info.has_lf_frame_level(requested_lf_level)
+                        && !matches!(process_mode, ProcessMode::Skip(_))
+                    {
+                        let header = self.frame_info.current_frame_header().unwrap();
+                        if header.frame_type == crate::headers::frame_header::FrameType::LFFrame
+                            && header.lf_level as usize == requested_lf_level
+                        {
+                            process_mode = ProcessMode::PreviewOutput;
+                        } else if header.lf_level as usize < requested_lf_level {
+                            // The matching LF frame already supplied the requested output.
+                            // Do not decode finer LF/reference frames just to replace it with
+                            // their own LFGlobal/LfGroups; their reference slots are not needed
+                            // for this reduced-resolution decode.
+                            process_mode = ProcessMode::Skip(header.is_visible());
+                        }
+                    }
+
+                    // The output mode may have changed after checking whether an exact LF-level
+                    // frame is available, so update the parser state only after that decision.
+                    self.state = ParserState::Sections {
+                        is_preview,
+                        process_mode,
+                    };
 
                     let level5_limits = level5_limits(input, decode_options);
                     let file_header = self.image_info.file_header();
@@ -510,7 +543,8 @@ impl CodestreamParser {
                             .fill_sections(input, &mut self.local_buffer)?;
 
                         match self.frame_info.process_sections(
-                            (process_mode == ProcessMode::Process)
+                            process_mode
+                                .renders_to_output()
                                 .then_some(output_buffers.as_deref_mut())
                                 .flatten(),
                             self.output_color_profile.as_ref().unwrap(),

@@ -65,7 +65,7 @@ fn upsample_lf_patch(
             }
 
             let input_channels = Channels::from_row_buffers(
-                std::slice::from_ref(&input_rows[c]),
+                std::slice::from_ref(&&input_rows[c]),
                 off,
                 global_y + 8,
                 src_full_size.1 + 10,
@@ -106,6 +106,7 @@ impl Frame {
         data_format: JxlDataFormat,
         output_rect: Rect,
         lf_level: usize,
+        downsample_shift: usize,
         orientation: Orientation,
         output_buffers: &mut [Option<OutputChannelRef>],
         output_color_info: &OutputColorInfo,
@@ -151,9 +152,27 @@ impl Frame {
             stage_sizes.push((size.0 * 8, size.1 * 8));
         }
 
-        // Work backwards from the requested output tile and keep a two-pixel halo at
+        // For a selected LF frame, its native pixels may need one or two additional
+        // box-downsampling steps (for 1:16 and 1:32 output). The source rectangle is
+        // expressed in this frame's native coordinates.
+        let factor = 1usize << downsample_shift;
+        let source_rect = if downsample_shift == 0 {
+            output_rect
+        } else {
+            let origin = (output_rect.origin.0 * factor, output_rect.origin.1 * factor);
+            let end = (
+                (output_rect.end().0 * factor).min(src[0].size().0),
+                (output_rect.end().1 * factor).min(src[0].size().1),
+            );
+            Rect {
+                origin,
+                size: (end.0.saturating_sub(origin.0), end.1.saturating_sub(origin.1)),
+            }
+        };
+
+        // Work backwards from the requested source tile and keep a two-pixel halo at
         // each scale. This avoids allocating full-frame intermediates for LF levels > 1.
-        let mut wanted = output_rect;
+        let mut wanted = source_rect;
         let mut stages = Vec::with_capacity(lf_level);
         for stage in (0..lf_level).rev() {
             let full_size = stage_sizes[stage];
@@ -213,10 +232,45 @@ impl Frame {
             current_origin = (core_rect.origin.0 * 8, core_rect.origin.1 * 8);
         }
 
-        let local_origin = (
-            output_rect.origin.0 - current_origin.0,
-            output_rect.origin.1 - current_origin.1,
-        );
+        let (current, local_origin) = if downsample_shift == 0 {
+            (
+                current,
+                (
+                    output_rect.origin.0 - current_origin.0,
+                    output_rect.origin.1 - current_origin.1,
+                ),
+            )
+        } else {
+            let mut downsampled = [
+                Image::new(output_rect.size)?,
+                Image::new(output_rect.size)?,
+                Image::new(output_rect.size)?,
+            ];
+            for c in 0..3 {
+                for y in 0..output_rect.size.1 {
+                    for x in 0..output_rect.size.0 {
+                        let x0 = x * factor;
+                        let y0 = y * factor;
+                        let x1 = (x0 + factor).min(current[c].size().0);
+                        let y1 = (y0 + factor).min(current[c].size().1);
+                        let mut sum = 0.0f32;
+                        let mut count = 0usize;
+                        for sy in y0..y1 {
+                            for sx in x0..x1 {
+                                sum += current[c].row(sy)[sx];
+                                count += 1;
+                            }
+                        }
+                        downsampled[c].row_mut(y)[x] = if count == 0 {
+                            0.0
+                        } else {
+                            sum / count as f32
+                        };
+                    }
+                }
+            }
+            (downsampled, (0, 0))
+        };
         let off = RowBuffer::x0_offset::<f32>();
         for y in 0..output_rect.size.1 {
             let frame_y = output_rect.origin.1 + y;
@@ -263,12 +317,25 @@ impl Frame {
         output_profile: &JxlColorProfile,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
-        if self.decoder_state.output_downsampling_shift != 0 || self.header.needs_blending() {
+        if self.header.needs_blending() {
             return Ok(false);
         }
-        if !((self.header.has_lf_frame() && self.header.frame_type == FrameType::RegularFrame)
-            || (self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0))
-        {
+        let output_shift = self.decoder_state.output_downsampling_shift as usize;
+        let selected_lf_level = output_shift / 3;
+        let is_full_resolution_preview = output_shift == 0
+            && self.header.frame_type == FrameType::RegularFrame
+            && self.header.has_lf_frame();
+        let is_selected_lf_frame = output_shift > 0
+            && self.header.frame_type == FrameType::LFFrame
+            && self.header.lf_level as usize == selected_lf_level;
+        if is_selected_lf_frame {
+            // The selected LF frame is rendered by the normal pipeline. That path can
+            // include the matching 1:2 / 1:4 HF passes and applies the exact residual
+            // downsample without replacing the result with an LF-only preview.
+            self.decoder_state.lf_frame_was_rendered = true;
+            return Ok(false);
+        }
+        if !is_full_resolution_preview {
             return Ok(false);
         }
 
@@ -300,13 +367,28 @@ impl Frame {
             return Ok(false);
         }
 
-        let canvas = self.decoder_state.file_header.codestream_image_size();
-        let lf_level = if self.header.frame_type == FrameType::RegularFrame {
+        let full_size = self.decoder_state.file_header.codestream_image_size();
+        let downsample_factor = 1usize << output_shift;
+        let canvas = (
+            full_size.0.div_ceil(downsample_factor),
+            full_size.1.div_ceil(downsample_factor),
+        );
+        let source_lf_level = if self.header.frame_type == FrameType::RegularFrame {
             1
         } else {
             self.header.lf_level as usize
         };
-        let scale = 1usize << (3 * lf_level);
+        let upsample_level = if is_full_resolution_preview {
+            source_lf_level
+        } else {
+            0
+        };
+        let downsample_shift = if is_selected_lf_frame {
+            output_shift - 3 * source_lf_level
+        } else {
+            0
+        };
+        let factor = 1usize << downsample_shift;
         let groups = std::mem::take(&mut self.lf_preview_dirty_groups);
         if groups.is_empty() {
             return Ok(false);
@@ -333,9 +415,20 @@ impl Frame {
         let bufs = BufferSplitter::new(&mut bufs);
         parallel_runner.run_ordered(regions.len(), None, &|i| {
             let r = regions[i];
-            let output_rect = Rect {
-                origin: (r.origin.0 * scale, r.origin.1 * scale),
-                size: (r.size.0 * scale, r.size.1 * scale),
+            let output_rect = if downsample_shift == 0 && upsample_level > 0 {
+                let scale = 1usize << (3 * upsample_level);
+                Rect {
+                    origin: (r.origin.0 * scale, r.origin.1 * scale),
+                    size: (r.size.0 * scale, r.size.1 * scale),
+                }
+            } else {
+                let end = r.end();
+                let origin = (r.origin.0 / factor, r.origin.1 / factor);
+                let end = (end.0.div_ceil(factor), end.1.div_ceil(factor));
+                Rect {
+                    origin,
+                    size: (end.0 - origin.0, end.1 - origin.1),
+                }
             }
             .clip(canvas);
             if output_rect.size.0 == 0 || output_rect.size.1 == 0 {
@@ -353,7 +446,8 @@ impl Frame {
                 color_type,
                 data_format,
                 output_rect,
-                lf_level,
+                upsample_level,
+                downsample_shift,
                 orientation,
                 &mut local,
                 &output_color_info,

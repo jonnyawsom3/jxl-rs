@@ -401,13 +401,20 @@ impl Frame {
         !header.can_be_referenced
     }
 
+    pub fn is_selected_lf_output(&self) -> bool {
+        let output_shift = self.decoder_state.output_downsampling_shift as usize;
+        output_shift > 0
+            && self.header.frame_type == FrameType::LFFrame
+            && self.header.lf_level as usize == output_shift / 3
+    }
+
     pub fn effective_upsampling_div(
         header: &FrameHeader,
         decoder_state: &DecoderState,
     ) -> usize {
         if !Self::is_leaf_frame(header)
             || header.lf_level != 0
-            || header.have_crop
+            || header.has_crop()
             || header.needs_blending()
             || header.has_patches()
             || header.has_splines()
@@ -442,12 +449,18 @@ impl Frame {
             return num_passes;
         }
 
+        let requested_lf_level = self.decoder_state.output_downsampling_shift as usize / 3;
+        if self.header.frame_type == FrameType::LFFrame
+            && self.header.lf_level as usize > requested_lf_level
+        {
+            // A coarser LF frame is only the base for the requested LF level. Its HF passes
+            // describe detail below the requested resolution and are not needed.
+            return 0;
+        }
+
         let eff_up = Self::effective_upsampling_div(&self.header, &self.decoder_state);
         let local_shift = self.local_downsampling_shift()
             .saturating_sub(eff_up.ilog2() as usize);
-        if local_shift == 0 {
-            return num_passes;
-        }
 
         let modular_passes = self
             .lf_global
@@ -459,6 +472,16 @@ impl Frame {
                     .map_or(0, |p| p + 1)
             })
             .unwrap_or(num_passes);
+
+        if local_shift == 0 {
+            return if self.is_selected_lf_output() {
+                // At an exact LF level, VarDCT HF is above the requested resolution, but
+                // Modular passes may still carry required channels (including squeezed data).
+                modular_passes
+            } else {
+                num_passes.max(modular_passes)
+            };
+        }
 
         let vardct_passes = if self.header.encoding == Encoding::VarDCT {
             if local_shift >= 3 {
@@ -492,7 +515,7 @@ impl Frame {
         has_cross_group_deps: bool,
         group: usize,
     ) -> bool {
-        if !Self::is_leaf_frame(header) || header.have_crop || has_cross_group_deps {
+        if !Self::is_leaf_frame(header) || header.has_crop() || has_cross_group_deps {
             return true;
         }
         let crop = decoder_state.output_crop_region;
@@ -523,7 +546,7 @@ impl Frame {
             .lf_global
             .as_ref()
             .is_some_and(|lfg| lfg.modular_global.has_cross_group_deps());
-        if !Self::is_leaf_frame(&self.header) || self.header.have_crop || cross_group {
+        if !Self::is_leaf_frame(&self.header) || self.header.has_crop() || cross_group {
             return true;
         }
         let crop = self.decoder_state.output_crop_region;
@@ -670,7 +693,10 @@ impl Frame {
             self.decoder_state.extra_channel_info(),
         );
         let can_render_features = feature_rendering_shift == upsampling_shift;
-        if self.header.restoration_filter.epf_iters > 0 && can_render_features {
+        if self.header.restoration_filter.epf_iters > 0
+            && can_render_features
+            && self.max_needed_passes() > 0
+        {
             self.epf_sigma.set(SigmaSource::new(
                 &self.header,
                 self.lf_global.as_ref().unwrap(),

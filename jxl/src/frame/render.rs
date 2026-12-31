@@ -635,7 +635,8 @@ impl Frame {
             .validate_state_after_transforms();
 
         let regions = buffer_splitter.into_changed_regions();
-        let rendered = !regions.is_empty() && self.header.frame_type == FrameType::RegularFrame;
+        let rendered = !regions.is_empty()
+            && (self.header.frame_type == FrameType::RegularFrame || self.is_selected_lf_output());
 
         self.reference_frame_data = reference_frame_data;
         self.lf_frame_data = lf_frame_data;
@@ -670,6 +671,10 @@ impl Frame {
                 && let Some(buffers) = api_buffers
                 && has_decoded_data
             {
+                if self.is_selected_lf_output() {
+                    self.decoder_state.lf_frame_was_rendered = true;
+                    return Ok(rendered);
+                }
                 return self.maybe_preview_lf_frame(
                     pixel_format,
                     buffers,
@@ -714,11 +719,32 @@ impl Frame {
         );
         let can_render_features = feature_rendering_shift == upsampling_shift;
 
+        // Skip restoration filters when rendering an exact native LF level: no HF
+        // coefficients are decoded for that output.
+        let skip_filters = decoder_state.output_downsampling_shift > 0
+            && frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level as usize
+                == decoder_state.output_downsampling_shift as usize / 3
+            && decoder_state.output_downsampling_shift as usize
+                == 3 * frame_header.lf_level as usize;
+
         // Skip output downsampling if the frame is saved before blending, and it is not visible.
-        let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
-            0
+        let selected_lf_output = decoder_state.output_downsampling_shift > 0
+            && frame_header.frame_type == FrameType::LFFrame
+            && frame_header.lf_level as usize
+                == decoder_state.output_downsampling_shift as usize / 3;
+        let requested_output_shift = if selected_lf_output {
+            decoder_state.output_downsampling_shift - 3 * frame_header.lf_level
         } else {
             decoder_state.output_downsampling_shift
+        };
+        let output_shift = if needs_full_resolution_save
+            && !frame_header.is_visible()
+            && !selected_lf_output
+        {
+            0
+        } else {
+            requested_output_shift
         };
         let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
             0
@@ -837,7 +863,7 @@ impl Frame {
         }
 
         let filters = &frame_header.restoration_filter;
-        if filters.gab && can_render_features {
+        if filters.gab && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(GaborishStage::new(
                 [
                     filters.gab_x_weight1,
@@ -853,7 +879,7 @@ impl Frame {
         }
 
         let rf = &frame_header.restoration_filter;
-        if rf.epf_iters >= 3 && can_render_features {
+        if rf.epf_iters >= 3 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf0Stage::new(
                 rf.epf_pass0_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -861,7 +887,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 1 && can_render_features {
+        if rf.epf_iters >= 1 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf1Stage::new(
                 1.0,
                 rf.epf_border_sad_mul,
@@ -869,7 +895,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 2 && can_render_features {
+        if rf.epf_iters >= 2 && can_render_features && !skip_filters {
             pipeline = pipeline.add_inout_stage(Epf2Stage::new(
                 rf.epf_pass2_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -965,9 +991,12 @@ impl Frame {
                 );
             }
 
-            // The frame is invisible and cannot be referenced, so the following stages cannot have
-            // any side effect; stop pipeline build.
-            return pipeline.build();
+            // Non-selected LF frames are only decoded to populate the reference LF slots.
+            // The selected LF frame also writes the requested output, after this native-resolution
+            // copy has been saved.
+            if !selected_lf_output {
+                return pipeline.build();
+            }
         }
         if frame_header.can_be_referenced && frame_header.save_before_ct {
             for i in 0..num_channels {
@@ -1059,7 +1088,7 @@ impl Frame {
             }
         }
 
-        if !frame_header.is_visible() {
+        if !frame_header.is_visible() && !selected_lf_output {
             return pipeline.build();
         }
 

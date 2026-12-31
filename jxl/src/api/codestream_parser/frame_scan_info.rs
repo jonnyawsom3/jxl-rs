@@ -49,6 +49,11 @@ impl FrameScanInfo {
         self.current_frame_box_parser_checkpoint = checkpoint;
     }
 
+    pub(super) fn has_lf_frame_level(&self, level: usize) -> bool {
+        (1..=DecoderState::NUM_LF_FRAMES).contains(&level)
+            && self.stored_frames[3 + level].is_some()
+    }
+
     /// Record frame info for the just-parsed frame.
     /// Called after process_non_section() creates a Frame, for frame scanning.
     pub(super) fn record(&mut self, header: &FrameHeader, animation: &Option<Animation>) {

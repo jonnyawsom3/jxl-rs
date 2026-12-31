@@ -851,7 +851,9 @@ impl Frame {
         };
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
-        if self.group_status.channel_status[group][0] == DataStatus::Zero && render_vardct {
+        let use_lf_upsample = self.group_status.channel_status[group][0] == DataStatus::Zero
+            || self.max_needed_passes() == 0;
+        if use_lf_upsample && render_vardct {
             info!("Upsampling LF for group {group}");
             upsample_lf_group(
                 group,

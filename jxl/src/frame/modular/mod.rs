@@ -595,27 +595,19 @@ impl FullModularImage {
         if can_do_partial_render && ds_shift > 0 {
             let mut skippable_residual = vec![false; buffer_info.len()];
             for chunk in &transform_steps {
-                let (residual, output, horizontal) = match &chunk.step {
-                    transforms::step::TransformStep::HSqueeze { buf_in, buf_out, .. } => {
-                        (buf_in[1], *buf_out, true)
-                    }
-                    transforms::step::TransformStep::VSqueeze { buf_in, buf_out, .. } => {
-                        (buf_in[1], *buf_out, false)
+                let (residual, output) = match &chunk.step {
+                    transforms::step::TransformStep::HSqueeze { buf_in, buf_out, .. }
+                    | transforms::step::TransformStep::VSqueeze { buf_in, buf_out, .. } => {
+                        (buf_in[1], buf_out.to_owned())
                     }
                     _ => continue,
                 };
                 let residual_info = &buffer_info[residual];
                 let channel_shift = residual_info.info.shift.unwrap_or((0, 0));
-                // Only compare the axis that this squeeze split. This is important for
-                // 4:2:0, where the residual retains a finer sampling shift on the other axis.
-                let residual_shift = if horizontal {
-                    channel_shift.0
-                } else {
-                    channel_shift.1
-                };
                 if residual_info.coded_channel_id >= 0
                     && !buffer_info[output].info.followed_by_palette
-                    && ds_shift >= residual_shift
+                    && channel_shift.0 <= ds_shift
+                    && channel_shift.1 <= ds_shift
                 {
                     skippable_residual[residual] = true;
                 }

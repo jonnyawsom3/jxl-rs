@@ -566,6 +566,7 @@ impl FrameInfo {
 
         let frame = self.frame.as_mut().unwrap();
         let frame_header = frame.header();
+        let preview_lf = output_buffers.is_some() && frame.is_selected_lf_output();
         if frame_header.num_groups() == 1 && frame_header.passes.num_passes == 1 {
             // Single-group special case.
             let Some(buf) = self.lf_global_section.take() else {
@@ -579,7 +580,7 @@ impl FrameInfo {
                 &mut output_buffers,
                 output_profile,
                 pixel_format,
-                false,
+                preview_lf,
                 parallel_runner,
             )?;
             return Ok(None);
@@ -692,7 +693,7 @@ impl FrameInfo {
                 &mut output_buffers,
                 pixel_format,
                 readers,
-                false,
+                preview_lf,
                 output_profile,
                 parallel_runner,
             )?;
@@ -768,7 +769,7 @@ impl FrameInfo {
             &mut output_buffers,
             pixel_format,
             group_readers,
-            false,
+            preview_lf,
             output_profile,
             parallel_runner,
         )?;
