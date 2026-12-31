@@ -354,8 +354,7 @@ impl ModularBuffer {
         if !can_consume || DISABLE_MODULAR_BUFFER_DEALLOCATION_FOR_DEBUG {
             return;
         }
-        #[allow(deprecated)]
-        if let Ok(1) = self.remaining_uses.fetch_update(
+        if let Ok(1) = self.remaining_uses.try_update(
             Ordering::Release,
             Ordering::Acquire,
             |remaining| remaining.checked_sub(1),
@@ -374,7 +373,7 @@ impl ModularBuffer {
         // Progressive rendering can revisit buffers as sections become final.
         // Ignore duplicate/stale notifications rather than underflowing the
         // counter or releasing a buffer before its final users are done.
-        let Ok(prev) = self.remaining_final_uses.fetch_update(
+        let Ok(prev) = self.remaining_final_uses.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |remaining| remaining.checked_sub(1),

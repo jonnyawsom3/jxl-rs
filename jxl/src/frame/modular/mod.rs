@@ -1008,7 +1008,7 @@ impl FullModularImage {
                 grid,
                 order_only,
             } in self.transform_steps[t]
-                .dependencies(&self.buffer_info, frame_header)
+                .dependencies(&self.buffer_info)
                 .iter()
             {
                 let buf = &mut self.buffer_info[*buffer].buffer_grid[*grid];
@@ -1062,7 +1062,7 @@ impl FullModularImage {
                 grid,
                 order_only,
             } in self.transform_steps[t]
-                .dependencies(&self.buffer_info, frame_header)
+                .dependencies(&self.buffer_info)
                 .iter()
             {
                 if self.rerendered_buffers.contains(&(*buffer, *grid)) {

@@ -1111,7 +1111,7 @@ impl TransformStepChunk {
         }
 
         if is_final {
-            for dep in self.dependencies(buffers, frame_header).iter() {
+            for dep in self.dependencies(buffers).iter() {
                 buffers[dep.buffer].buffer_grid[dep.grid].mark_final_use_done(recycler);
             }
         }
@@ -1143,7 +1143,7 @@ impl TransformStepChunk {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct TransformDependency {
     pub buffer: usize,
     pub grid: usize,
@@ -1172,7 +1172,7 @@ fn deduplicate_dependencies(
     dependencies: SmallVec<TransformDependency, 9>,
 ) -> SmallVec<TransformDependency, 9> {
     let mut unique = SmallVec::new();
-    for dep in dependencies {
+    for dep in dependencies.iter().copied() {
         if let Some(existing) = unique
             .iter_mut()
             .find(|existing| existing.buffer == dep.buffer && existing.grid == dep.grid)
@@ -1251,7 +1251,6 @@ impl TransformStepChunk {
     pub fn dependencies(
         &self,
         buffers: &[ModularBufferInfo],
-        frame_header: &FrameHeader,
     ) -> SmallVec<TransformDependency, 9> {
         let dependencies = match &self.step {
             TransformStep::Rct {
