@@ -61,6 +61,29 @@ fn squeeze_residual_is_averaged_out(
     })
 }
 
+fn channel_matches_downsampled_grid(
+    source: ChannelInfo,
+    candidate: ChannelInfo,
+    ds_shift: usize,
+) -> bool {
+    let Some(source_shift) = source.shift else {
+        return false;
+    };
+    let factor = 1usize << ds_shift;
+    let expected_size = (
+        source.size.0.div_ceil(factor),
+        source.size.1.div_ceil(factor),
+    );
+    let expected_shift = (
+        source_shift.0 + ds_shift,
+        source_shift.1 + ds_shift,
+    );
+
+    candidate.size == expected_size
+        && candidate.shift == Some(expected_shift)
+        && candidate.origin_shift == source.origin_shift
+}
+
 fn remap_step(step: &mut TransformStep, aliases: &[Option<usize>]) {
     let remap = |buffer: &mut usize| *buffer = resolve_alias(*buffer, aliases);
     match step {
@@ -151,11 +174,14 @@ fn prune_squeeze_dependencies(
     transform_steps: Vec<TransformStep>,
     ds_shift: usize,
 ) -> (Vec<TransformStep>, HashSet<usize>) {
-    let mut needed: HashSet<usize> = buffer_info
+    let original_info: Vec<_> = buffer_info.iter().map(|info| info.info).collect();
+    let output_channels: Vec<_> = buffer_info
         .iter()
         .enumerate()
-        .filter_map(|(idx, info)| info.info.output_channel_idx.map(|_| idx))
+        .filter_map(|(idx, info)| info.info.output_channel_idx.map(|channel| (idx, channel)))
         .collect();
+
+    let mut needed: HashSet<usize> = output_channels.iter().map(|&(buffer, _)| buffer).collect();
     let mut aliases = vec![None; buffer_info.len()];
     let mut keep_step = vec![false; transform_steps.len()];
 
@@ -217,30 +243,74 @@ fn prune_squeeze_dependencies(
         }
     }
 
-    let output_channels: Vec<_> = buffer_info
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, info)| info.info.output_channel_idx.map(|channel| (idx, channel)))
-        .collect();
+    let mut retained_steps = Vec::new();
+    for (step_idx, mut step) in transform_steps.iter().cloned().enumerate() {
+        if keep_step[step_idx] {
+            remap_step(&mut step, &aliases);
+            retained_steps.push(step);
+        }
+    }
+
+    // Metadata must be propagated through the retained inverse transforms before
+    // checking the result: a kept unsqueeze can bring a channel back to the requested
+    // grid even when its output buffer's pre-transform metadata is still full-sized.
+    for step in retained_steps.iter().rev() {
+        update_output_info(buffer_info, step);
+    }
+
+    // A squeeze can be bypassed only when the resulting average inputs form the
+    // requested grid for every output channel. Checking only the residual's split
+    // axis is insufficient: independently shifted chroma/extra channels could then
+    // be left at a different resolution and produce blurred or desaturated output.
+    let all_channels_match_requested_grid = output_channels.iter().all(|&(buffer, _)| {
+        let source = original_info[buffer];
+        let candidate = buffer_info[resolve_alias(buffer, &aliases)].info;
+        channel_matches_downsampled_grid(source, candidate, ds_shift)
+    });
+
+    if !all_channels_match_requested_grid {
+        // There is no common native average grid for all channels at this output
+        // size. Restore the metadata and keep only the inverse transforms required
+        // to reconstruct the full image; do not leave a subset of channels on a
+        // different average level.
+        for (info, original) in buffer_info.iter_mut().zip(&original_info) {
+            info.info = *original;
+        }
+        aliases.fill(None);
+        needed.clear();
+        needed.extend(output_channels.iter().map(|&(buffer, _)| buffer));
+        keep_step.fill(false);
+
+        for (step_idx, step) in transform_steps.iter().enumerate() {
+            let (inputs, outputs) = step_io(step);
+            if outputs.iter().any(|buffer| needed.contains(buffer)) {
+                keep_step[step_idx] = true;
+                needed.extend(inputs);
+            }
+        }
+
+        retained_steps.clear();
+        retained_steps.extend(
+            transform_steps
+                .iter()
+                .cloned()
+                .enumerate()
+                .filter_map(|(step_idx, step)| keep_step[step_idx].then_some(step)),
+        );
+        for step in retained_steps.iter().rev() {
+            update_output_info(buffer_info, step);
+        }
+    }
+
+    // Redirect output markers only after deciding whether the complete image can use
+    // the native average grid. If it cannot, aliases have been reset and every output
+    // channel continues through its required inverse-transform chain.
     for (buffer, _) in &output_channels {
         buffer_info[*buffer].info.output_channel_idx = None;
     }
     for (buffer, channel) in output_channels {
         let output = resolve_alias(buffer, &aliases);
         buffer_info[output].info.output_channel_idx = Some(channel);
-    }
-
-    let mut retained_steps = Vec::new();
-    for (step_idx, mut step) in transform_steps.into_iter().enumerate() {
-        if keep_step[step_idx] {
-            remap_step(&mut step, &aliases);
-            retained_steps.push(step);
-        }
-    }
-    // Inverse-transform inputs are outputs of later metadata steps. Propagate their
-    // dimensions from the innermost transform outwards.
-    for step in retained_steps.iter().rev() {
-        update_output_info(buffer_info, step);
     }
 
     let needed = needed
@@ -1047,7 +1117,48 @@ pub fn make_grids(
 
 #[cfg(test)]
 mod squeeze_skip_tests {
-    use super::squeeze_residual_is_averaged_out;
+    use super::{channel_matches_downsampled_grid, squeeze_residual_is_averaged_out};
+    use crate::frame::modular::ChannelInfo;
+    use crate::headers::bit_depth::BitDepth;
+
+    fn channel(
+        size: (usize, usize),
+        shift: (usize, usize),
+        origin_shift: (usize, usize),
+    ) -> ChannelInfo {
+        ChannelInfo {
+            output_channel_idx: None,
+            size,
+            shift: Some(shift),
+            origin_shift: Some(origin_shift),
+            bit_depth: BitDepth::integer_samples(8),
+            followed_by_palette: false,
+        }
+    }
+
+    #[test]
+    fn squeeze_average_must_match_requested_grid_for_every_channel() {
+        let luma = channel((128, 64), (0, 0), (0, 0));
+        let luma_avg = channel((32, 16), (2, 2), (0, 0));
+        assert!(channel_matches_downsampled_grid(luma, luma_avg, 2));
+
+        let chroma = channel((64, 32), (1, 1), (1, 1));
+        let chroma_avg = channel((16, 8), (3, 3), (1, 1));
+        assert!(channel_matches_downsampled_grid(chroma, chroma_avg, 2));
+
+        // A single chroma channel at half the required width/height must prevent
+        // direct-average output for the whole image.
+        let undersized_chroma_avg = channel((8, 8), (4, 3), (1, 1));
+        assert!(!channel_matches_downsampled_grid(
+            chroma,
+            undersized_chroma_avg,
+            2,
+        ));
+
+        // An average that has not reached the requested grid is not a direct output.
+        let undersized_luma_avg = channel((64, 32), (1, 1), (0, 0));
+        assert!(!channel_matches_downsampled_grid(luma, undersized_luma_avg, 2));
+    }
 
     #[test]
     fn squeeze_skip_uses_the_split_axis_and_original_channel_grid() {

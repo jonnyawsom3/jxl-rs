@@ -383,13 +383,16 @@ impl Frame {
             return Ok(false);
         }
 
-        let groups = std::mem::take(&mut self.lf_preview_dirty_groups);
+        // Keep dirty groups in the frame while the selected source borrows `self`.
+        // They are cleared only after the preview render has completed successfully.
+        let groups: Vec<_> = self.lf_preview_dirty_groups.iter().copied().collect();
         if groups.is_empty() {
             return Ok(false);
         }
         let region_shift = frame_shift as i32 - output_shift as i32;
         let regions_storage: Vec<Rect> = groups
-            .into_iter()
+            .iter()
+            .copied()
             .map(|g| scale_rect(self.header.group_rect(g), region_shift).clip(target_size))
             .collect();
         let regions = &regions_storage[..];
@@ -438,6 +441,12 @@ impl Frame {
                 &output_tf,
             )
         })?;
+
+        // `src` may borrow an LF image from `self`; defer mutating the dirty set until
+        // after the render closure has finished using that borrow.
+        for group in groups {
+            self.lf_preview_dirty_groups.remove(&group);
+        }
 
         let rendered = regions.iter().any(|r| r.size.0 != 0 && r.size.1 != 0);
         let max_needed_passes = self.max_needed_passes();
