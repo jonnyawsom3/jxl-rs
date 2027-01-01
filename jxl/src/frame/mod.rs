@@ -478,20 +478,33 @@ impl Frame {
         if ds_shift == 0 {
             return num_passes;
         }
-
-        let modular_passes = (0..num_passes)
-            .rev()
-            .find(|&pass| {
-                self.lf_global
-                    .as_ref()
-                    .is_none_or(|lf_global| !lf_global.modular_global.hf_pass_is_empty(pass))
-            })
-            .map_or(0, |pass| pass + 1);
-
+        
+        // VarDCT colour passes are selected from Passes metadata. Modular HF pass
+        // availability must not extend that chain. Keep all passes when extra
+        // channels are present, since their progressive data can still be required.
+        
         if self.header.encoding == Encoding::VarDCT {
-            self.max_needed_vardct_passes().max(modular_passes)
+            let vardct_passes = if ds_shift >= 3 {
+                0
+            } else {
+                self.header
+                    .passes
+                    .num_passes_for_downsampling(1usize << ds_shift)
+            };
+            if self.header.num_extra_channels > 0 {
+                num_passes
+            } else {
+                vardct_passes
+            }
         } else {
-            modular_passes
+            (0..num_passes)
+                .rev()
+                .find(|&pass| {
+                    self.lf_global
+                        .as_ref()
+                        .is_none_or(|lf_global| !lf_global.modular_global.hf_pass_is_empty(pass))
+                })
+                .map_or(0, |pass| pass + 1)
         }
     }
 
