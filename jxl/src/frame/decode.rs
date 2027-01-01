@@ -706,7 +706,7 @@ impl Frame {
             let use_i16 = max_coeff_mag <= i16::MAX as u64;
             // Since the render pipeline keeps finalized channels, we only need to store
             // HF coefficients across calls if passes are decoded incrementally.
-            let hf_coefficients = if passes.len() <= 1 {
+            let hf_coefficients = if self.max_needed_passes() <= 1 {
                 vec![]
             } else {
                 (0..self.header.num_groups())
