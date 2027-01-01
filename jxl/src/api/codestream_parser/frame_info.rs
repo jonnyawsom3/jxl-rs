@@ -684,26 +684,19 @@ impl FrameInfo {
 
         let mut check_group = |g: usize| {
             let mut sections = vec![];
-            let mut advanced = false;
             for (pass, grp) in self.hf_sections[g]
                 .iter()
                 .enumerate()
                 .skip(self.section_state.completed_passes[g] as usize)
-                .take(max_passes.saturating_sub(
-                    self.section_state.completed_passes[g] as usize,
-                ))
             {
-                let Some(section) = &grp else {
+                let Some(s) = &grp else {
                     break;
                 };
                 self.section_state.completed_passes[g] += 1;
-                advanced = true;
-                sections.push((pass, frame.decoder_state.bit_reader(&section.data)));
+                sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
             }
             if !sections.is_empty() {
                 group_readers.push((g, sections));
-            }
-            if advanced {
                 processed_groups.push(g);
             }
         };
@@ -724,33 +717,18 @@ impl FrameInfo {
             self.candidate_hf_sections.clear();
         }
 
-        if !group_readers.is_empty() || !self.section_state.hf_groups_done {
-            self.pixels_dirty |= frame.decode_and_render_hf_groups(
-                &mut output_buffers,
-                pixel_format,
-                group_readers,
-                false,
-                output_profile,
-                parallel_runner,
-            )?;
-        }
+        self.pixels_dirty |= frame.decode_and_render_hf_groups(
+            &mut output_buffers,
+            pixel_format,
+            group_readers,
+            false,
+            output_profile,
+            parallel_runner,
+        )?;
 
-        for g in processed_groups {
+        for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
                 self.hf_sections[g][i as usize] = None;
-            }
-        }
-
-        if self.section_state.completed_passes
-            .iter()
-            .all(|&completed| completed as usize >= max_passes)
-        {
-            self.section_state.hf_groups_done = true;
-            self.candidate_hf_sections.clear();
-            for sections in &mut self.hf_sections {
-                for section in sections.iter_mut().skip(max_passes) {
-                    *section = None;
-                }
             }
         }
 
