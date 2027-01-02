@@ -263,15 +263,17 @@ pub(in crate::frame::modular) fn decode_modular_subbitstream(
         return Err(Error::NoGlobalTree);
     }
     let local_tree = if !header.use_global_tree {
-        let num_local_samples = full_substream_info.map(|(samples, _)| samples).unwrap_or_else(|| {
-            buffers
-                .iter()
-                .map(|buf| {
-                    let (width, height) = buf.channel_info(storage).size;
-                    width * height
-                })
-                .sum::<usize>()
-        });
+        let num_local_samples = full_substream_info
+            .map(|(samples, _)| samples)
+            .unwrap_or_else(|| {
+                buffers
+                    .iter()
+                    .map(|buf| {
+                        let (width, height) = buf.channel_info(storage).size;
+                        width * height
+                    })
+                    .sum::<usize>()
+            });
         let size_limit = (1024 + num_local_samples).min(1 << 20);
         Some(Tree::read(
             br,
@@ -289,13 +291,15 @@ pub(in crate::frame::modular) fn decode_modular_subbitstream(
         local_tree.as_ref().unwrap()
     };
 
-    let image_width = full_substream_info.map(|(_, width)| width).unwrap_or_else(|| {
-        buffers
-            .iter()
-            .map(|info| info.channel_info(storage).size.0)
-            .max()
-            .unwrap_or(0)
-    });
+    let image_width = full_substream_info
+        .map(|(_, width)| width)
+        .unwrap_or_else(|| {
+            buffers
+                .iter()
+                .map(|info| info.channel_info(storage).size.0)
+                .max()
+                .unwrap_or(0)
+        });
 
     if can_decode_fast_lossless(tree) {
         decode_fast_lossless(buffers, tree, br, partial_decoded_buffers, storage)?

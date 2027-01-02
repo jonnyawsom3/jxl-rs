@@ -379,6 +379,21 @@ impl FrameInfo {
         Ok(())
     }
 
+    fn account_skipped_section(&mut self, section: Section) {
+        match section {
+            Section::LfGlobal => {
+                self.section_state.lf_global_done = true;
+            }
+            Section::Lf { .. } => {
+                self.section_state.remaining_lf = self.section_state.remaining_lf.saturating_sub(1);
+            }
+            Section::HfGlobal => {
+                self.section_state.hf_global_done = true;
+            }
+            Section::Hf { .. } => {}
+        }
+    }
+
     pub fn dequeue_ready_sections(&mut self) {
         // Dequeue ready sections.
         while self
@@ -388,6 +403,14 @@ impl FrameInfo {
         {
             let s = self.sections.pop_front().unwrap();
             self.ready_section_data -= s.len;
+
+            if self.frame.as_ref().is_some_and(|f| {
+                (!f.needs_lf_global_for_pass_pruning() || self.section_state.lf_global_done)
+                    && !f.section_is_needed(s.section)
+            }) {
+                self.account_skipped_section(s.section);
+                continue;
+            }
 
             match s.section {
                 Section::LfGlobal => {
@@ -428,18 +451,90 @@ impl FrameInfo {
         }
     }
 
+    /// Fills ready sections from `input`. Returns `Ok(true)` when filling paused right after
+    /// `LfGlobal` became available so the caller can decode `LfGlobal` before deciding which
+    /// remaining sections to skip.
     pub fn fill_sections(
         &mut self,
         input: &mut CodestreamInput,
         buf: &mut SmallBuffer,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // TODO(veluca): consider re-using `section_buffers` between different iterations.
-        let mut total = 0;
+        let mut total = 0usize;
+        let can_prune_now = self.frame.as_ref().is_some_and(|f| {
+            !f.needs_lf_global_for_pass_pruning() || self.section_state.lf_global_done
+        });
+        let pause_after_lf_global = self.frame.as_ref().is_some_and(|f| {
+            f.needs_lf_global_for_pass_pruning() && !self.section_state.lf_global_done
+        });
+
         loop {
+            self.dequeue_ready_sections();
+            if self.sections.is_empty() {
+                return Ok(false);
+            }
+            if pause_after_lf_global && self.lf_global_section.is_some() {
+                return Ok(true);
+            }
+
+            if can_prune_now
+                && self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| !f.section_is_needed(self.sections[0].section))
+            {
+                let mut skip_run_len = 0u64;
+                let mut skip_run_count = 0usize;
+                let frame = self.frame.as_ref().unwrap();
+                for s in &self.sections {
+                    if frame.section_is_needed(s.section) {
+                        break;
+                    }
+                    skip_run_len = skip_run_len.saturating_add(s.len as u64);
+                    skip_run_count += 1;
+                }
+                for s in self.sections.iter_mut().take(skip_run_count) {
+                    if !s.data.is_empty() {
+                        s.data = Vec::new();
+                    }
+                }
+                let need_skip =
+                    (skip_run_len - self.ready_section_data as u64).min(usize::MAX as u64) as usize;
+                if need_skip == 0 {
+                    continue;
+                }
+                match input.skip(need_skip) {
+                    Ok(0) => return Ok(false),
+                    Ok(skipped) => {
+                        buf.mark_consumed(skipped as u64);
+                        self.ready_section_data += skipped;
+                        total += skipped;
+                        continue;
+                    }
+                    Err(Error::OutOfBounds(_)) if total > 0 => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+
+            let max_sections = {
+                let mut count = 0usize;
+                let frame = self.frame.as_ref();
+                for s in &self.sections {
+                    if can_prune_now && frame.is_some_and(|f| !f.section_is_needed(s.section)) {
+                        break;
+                    }
+                    count += 1;
+                    if pause_after_lf_global && s.section == Section::LfGlobal {
+                        break;
+                    }
+                }
+                count
+            };
+
             let available_codestream = input.available_bytes();
             let mut available_codestream = match (available_codestream, total) {
                 (Ok(a), _) => a.max(1),
-                (Err(Error::OutOfBounds(_)), t) if t > 0 => return Ok(()),
+                (Err(Error::OutOfBounds(_)), t) if t > 0 => return Ok(false),
                 (Err(e), _) => return Err(e),
             };
             let mut readable_section_data = self.ready_section_data + available_codestream;
@@ -447,17 +542,17 @@ impl FrameInfo {
             // available data. Section lengths come from the untrusted TOC, so
             // grow buffers only as far as the data we can actually read; a
             // truncated stream must not trigger a huge upfront allocation.
-            for buf in self.sections.iter_mut() {
-                if buf.data.len() < buf.len && buf.data.len() < readable_section_data {
-                    let target = buf.len.min(readable_section_data);
-                    if target == buf.len {
-                        buf.data.try_reserve_exact(target - buf.data.len())?;
+            for s in self.sections.iter_mut().take(max_sections) {
+                if s.data.len() < s.len && s.data.len() < readable_section_data {
+                    let target = s.len.min(readable_section_data);
+                    if target == s.len {
+                        s.data.try_reserve_exact(target - s.data.len())?;
                     } else {
-                        buf.data.try_reserve(target - buf.data.len())?;
+                        s.data.try_reserve(target - s.data.len())?;
                     }
-                    buf.data.resize(target, 0);
+                    s.data.resize(target, 0);
                 }
-                readable_section_data = readable_section_data.saturating_sub(buf.data.len());
+                readable_section_data = readable_section_data.saturating_sub(s.data.len());
                 if readable_section_data == 0 {
                     break;
                 }
@@ -465,14 +560,14 @@ impl FrameInfo {
             // Prepare buffers to read into.
             let mut section_buffers = vec![];
             let mut ready = self.ready_section_data;
-            for buf in self.sections.iter_mut() {
-                if buf.data.is_empty() && buf.len != 0 {
+            for s in self.sections.iter_mut().take(max_sections) {
+                if s.data.is_empty() && s.len != 0 {
                     break;
                 }
-                let len = buf.data.len();
+                let len = s.data.len();
                 if len > ready {
                     let readable = (available_codestream + ready).min(len);
-                    section_buffers.push(IoSliceMut::new(&mut buf.data[ready..readable]));
+                    section_buffers.push(IoSliceMut::new(&mut s.data[ready..readable]));
                     available_codestream = available_codestream.saturating_sub(readable - ready);
                     if available_codestream == 0 {
                         break;
@@ -480,16 +575,17 @@ impl FrameInfo {
                 }
                 ready = ready.saturating_sub(len);
             }
+            if section_buffers.is_empty() {
+                return Ok(false);
+            }
             let num = input.read(&mut section_buffers[..])?;
             if num == 0 {
-                break;
+                return Ok(false);
             }
             self.ready_section_data += num;
             total += num;
             buf.mark_consumed(num as u64);
-            self.dequeue_ready_sections();
         }
-        Ok(())
     }
 
     // Returns whether we modified the pixels.
@@ -511,7 +607,11 @@ impl FrameInfo {
         } else {
             frame.header.passes.num_passes as usize
         };
-        let need_hf_meta = !is_complete || frame.max_needed_vardct_passes() > 0;
+        let need_hf_meta = !is_complete || frame.need_hf_meta();
+        if need_hf_meta || frame.needs_epf_sigma() {
+            frame.ensure_hf_meta()?;
+        }
+        let allow_modular_lf_early_stop = is_complete && !need_hf_meta && max_passes == 0;
         {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
@@ -524,11 +624,12 @@ impl FrameInfo {
                 lf_splitter.as_ref(),
                 hf_meta_splitter.as_ref(),
                 need_hf_meta,
+                allow_modular_lf_early_stop,
             )?;
         }
         frame.post_decode_lf_group(0);
         if need_hf_meta {
-            frame.decode_hf_global(&mut br)?;
+            frame.decode_hf_global(&mut br, max_passes)?;
         }
         frame.finalize_lf(parallel_runner)?;
         let group_readers = if max_passes > 0 {
@@ -564,6 +665,10 @@ impl FrameInfo {
             .map(|x| x.len - self.ready_section_data);
 
         let frame = self.frame.as_mut().unwrap();
+        if frame.is_passthrough_lf_frame() {
+            return Ok(data_for_next_section);
+        }
+
         let frame_header = frame.header();
         if frame_header.num_groups() == 1 && frame_header.passes.num_passes == 1 {
             // Single-group special case.
@@ -581,6 +686,7 @@ impl FrameInfo {
                 false,
                 parallel_runner,
             )?;
+            self.section_state.hf_groups_done = true;
             return Ok(None);
         }
 
@@ -594,14 +700,28 @@ impl FrameInfo {
         }
 
         let max_passes = frame.max_needed_passes();
-        let need_hf_meta = frame.max_needed_vardct_passes() > 0;
+        let need_hf_meta = frame.need_hf_meta();
+        if need_hf_meta || frame.needs_epf_sigma() {
+            frame.ensure_hf_meta()?;
+        }
 
-        {
+        // Drop any LF sections that were already pre-dequeued before `LfGlobal` finished
+        // if they turn out to be unneeded.
+        if !self.lf_sections.is_empty() && !frame.section_is_needed(Section::Lf { group: 0 }) {
+            let skipped = self.lf_sections.len();
+            self.lf_sections.clear();
+            self.section_state.remaining_lf =
+                self.section_state.remaining_lf.saturating_sub(skipped);
+        }
+
+        if !self.lf_sections.is_empty() {
             let lf_splitter = frame.lf_image.as_mut().map(LfImageSplitter::new);
             let hf_meta_splitter = frame.hf_meta.as_mut().map(HfMetaSplitter::new);
             let header = &frame.header;
             let decoder_state = &frame.decoder_state;
             let lf_global = frame.lf_global.as_ref().unwrap();
+            let allow_modular_lf_early_stop =
+                !(header.encoding == Encoding::VarDCT && need_hf_meta);
 
             parallel_runner.run_ordered(
                 self.lf_sections.len(),
@@ -620,13 +740,13 @@ impl FrameInfo {
                         lf_splitter.as_ref(),
                         hf_meta_splitter.as_ref(),
                         need_hf_meta,
+                        allow_modular_lf_early_stop,
                     )?;
                     Ok(())
                 },
             )?;
         }
 
-        let processed_lf = !self.lf_sections.is_empty();
         for lf_section in self.lf_sections.drain(..) {
             let Section::Lf { group } = lf_section.section else {
                 unreachable!()
@@ -640,7 +760,7 @@ impl FrameInfo {
         }
 
         // The LF preview needs only the LF groups, so don't wait for HfGlobal.
-        if processed_lf {
+        if !frame.is_lf_finalized() {
             frame.finalize_lf(parallel_runner)?;
         }
 
@@ -648,7 +768,10 @@ impl FrameInfo {
             self.hf_global_section = None;
             self.section_state.hf_global_done = true;
         } else if let Some(hf_global) = self.hf_global_section.take() {
-            frame.decode_hf_global(&mut frame.decoder_state.bit_reader(&hf_global.data))?;
+            frame.decode_hf_global(
+                &mut frame.decoder_state.bit_reader(&hf_global.data),
+                max_passes,
+            )?;
             self.section_state.hf_global_done = true;
         }
 
@@ -665,8 +788,9 @@ impl FrameInfo {
             }
             if !self.section_state.hf_groups_done {
                 self.section_state.hf_groups_done = true;
-                let group_readers: Vec<_> =
-                    (0..frame.header().num_groups()).map(|g| (g, vec![])).collect();
+                let group_readers: Vec<_> = (0..frame.header().num_groups())
+                    .map(|g| (g, vec![]))
+                    .collect();
                 self.pixels_dirty |= frame.decode_and_render_hf_groups(
                     &mut output_buffers,
                     pixel_format,
@@ -679,31 +803,36 @@ impl FrameInfo {
             return Ok(data_for_next_section);
         }
 
+        if self.section_state.hf_groups_done {
+            self.candidate_hf_sections.clear();
+            for sections in &mut self.hf_sections {
+                for section in sections.iter_mut().skip(max_passes) {
+                    *section = None;
+                }
+            }
+            return Ok(data_for_next_section);
+        }
+
         let mut group_readers = vec![];
         let mut processed_groups = vec![];
 
         let mut check_group = |g: usize| {
             let mut sections = vec![];
-            let mut advanced = false;
+            let completed = self.section_state.completed_passes[g] as usize;
             for (pass, grp) in self.hf_sections[g]
                 .iter()
                 .enumerate()
-                .skip(self.section_state.completed_passes[g] as usize)
-                .take(max_passes.saturating_sub(
-                    self.section_state.completed_passes[g] as usize,
-                ))
+                .skip(completed)
+                .take(max_passes.saturating_sub(completed))
             {
-                let Some(section) = &grp else {
+                let Some(s) = &grp else {
                     break;
                 };
                 self.section_state.completed_passes[g] += 1;
-                advanced = true;
-                sections.push((pass, frame.decoder_state.bit_reader(&section.data)));
+                sections.push((pass, frame.decoder_state.bit_reader(&s.data)));
             }
             if !sections.is_empty() {
                 group_readers.push((g, sections));
-            }
-            if advanced {
                 processed_groups.push(g);
             }
         };
@@ -724,7 +853,7 @@ impl FrameInfo {
             self.candidate_hf_sections.clear();
         }
 
-        if !group_readers.is_empty() || !self.section_state.hf_groups_done {
+        if !group_readers.is_empty() {
             self.pixels_dirty |= frame.decode_and_render_hf_groups(
                 &mut output_buffers,
                 pixel_format,
@@ -735,13 +864,15 @@ impl FrameInfo {
             )?;
         }
 
-        for g in processed_groups {
+        for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
                 self.hf_sections[g][i as usize] = None;
             }
         }
 
-        if self.section_state.completed_passes
+        if self
+            .section_state
+            .completed_passes
             .iter()
             .all(|&completed| completed as usize >= max_passes)
         {
@@ -767,9 +898,13 @@ impl FrameInfo {
         let Some(frame) = self.frame.as_mut() else {
             return Ok(());
         };
+        if frame.is_passthrough_lf_frame() {
+            return Ok(());
+        }
         if self.section_state.hf_groups_done
             && !(frame.header.frame_type == FrameType::LFFrame
-                && frame.header.lf_level > 0
+                && frame.header.lf_level == 1
+                && frame.decoder_state.output_downsampling_shift == 0
                 && !frame.decoder_state.lf_frame_was_rendered)
         {
             return Ok(());

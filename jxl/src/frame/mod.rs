@@ -122,13 +122,10 @@ pub struct DecoderState {
     pub(super) file_header: FileHeader,
     pub(super) reference_frames: Arc<[Option<ReferenceFrame>; Self::MAX_STORED_FRAMES]>,
     pub(super) lf_frames: [Option<[Image<f32>; 3]>; Self::NUM_LF_FRAMES],
-    // Whether each saved LF frame uses the next, coarser LF frame as its LF source.
-    pub(super) lf_frame_uses_next_level: [bool; Self::NUM_LF_FRAMES],
+    // Total downsampling shift of each saved LF frame relative to the codestream image
+    // (`3 * lf_level` when saved at native LF resolution, or `3 * lf_level + lf_frame_ds_shift`
+    // when saved directly on a downsampled grid).
     pub(super) lf_frame_source_shifts: [u8; Self::NUM_LF_FRAMES],
-    pub(super) lf_frame_is_lf_image: [bool; Self::NUM_LF_FRAMES],
-    pub(super) lf_frame_hshift: [[u8; 3]; Self::NUM_LF_FRAMES],
-    pub(super) lf_frame_vshift: [[u8; 3]; Self::NUM_LF_FRAMES],
-    pub(super) lf_frame_group_dim: [usize; Self::NUM_LF_FRAMES],
     pub render_spotcolors: bool,
     #[cfg(test)]
     pub use_simple_pipeline: bool,
@@ -144,12 +141,10 @@ pub struct DecoderState {
     pub output_viewport: Rect,
     pub level5_limits: bool,
     pub sample_limit: Option<usize>,
-    // Whether the latest LF frame was fully rendered.
+    // Whether the latest level 1 LF frame was fully rendered.
     // If this is set to `true`, early flushing in the main frame
     // (before HF is available) will do nothing.
     pub lf_frame_was_rendered: bool,
-    // Whether the requested output is complete using LF data alone, without HF reconstruction.
-    pub lf_preview_is_final: bool,
 }
 
 impl DecoderState {
@@ -170,12 +165,7 @@ impl DecoderState {
         for (i, frame) in self.lf_frames.iter_mut().enumerate() {
             if !keep_slots[Self::MAX_STORED_FRAMES + i] {
                 *frame = None;
-                self.lf_frame_uses_next_level[i] = false;
                 self.lf_frame_source_shifts[i] = 0;
-                self.lf_frame_is_lf_image[i] = false;
-                self.lf_frame_hshift[i] = [0; 3];
-                self.lf_frame_vshift[i] = [0; 3];
-                self.lf_frame_group_dim[i] = 0;
             }
         }
     }
@@ -191,12 +181,7 @@ impl DecoderState {
             file_header,
             reference_frames: Arc::new([None, None, None, None]),
             lf_frames: std::array::from_fn(|_| None),
-            lf_frame_uses_next_level: [false; Self::NUM_LF_FRAMES],
             lf_frame_source_shifts: [0; Self::NUM_LF_FRAMES],
-            lf_frame_is_lf_image: [false; Self::NUM_LF_FRAMES],
-            lf_frame_hshift: [[0; 3]; Self::NUM_LF_FRAMES],
-            lf_frame_vshift: [[0; 3]; Self::NUM_LF_FRAMES],
-            lf_frame_group_dim: [0; Self::NUM_LF_FRAMES],
             render_spotcolors: options.render_spot_colors,
             #[cfg(test)]
             use_simple_pipeline: options.test_options.use_simple_pipeline,
@@ -212,7 +197,6 @@ impl DecoderState {
             level5_limits,
             sample_limit: options.sample_limit,
             lf_frame_was_rendered: false,
-            lf_preview_is_final: false,
         })
     }
 
@@ -383,8 +367,11 @@ pub struct Frame {
     render_pipeline: Option<Box<crate::render::LowMemoryRenderPipeline>>,
     reference_frame_data: Option<Vec<Image<f32>>>,
     lf_frame_data: Option<[Image<f32>; 3]>,
-    // Absolute downsampling shift of lf_frame_data relative to the codestream image.
+    // Total downsampling shift of `lf_frame_data` relative to the codestream image.
     lf_frame_data_source_shift: usize,
+    // True when this invisible VarDCT LF frame can forward the next-level LF frame directly
+    // without decoding any of its own sections.
+    passthrough_lf_frame: bool,
     section0_render_up_to_date: bool,
     /// All LF groups are decoded and `finalize_lf` has run, so the LF can be rendered.
     lf_finalized: bool,
@@ -401,98 +388,192 @@ pub struct Frame {
     buffer_recycler: Arc<BufferRecycler>,
     // LF groups that received data or have modified neighbors and need to be previewed.
     lf_preview_dirty_groups: BTreeSet<usize>,
-    lf_preview_replaces_vardct: bool,
-    lf_preview_source_is_lf_image: bool,
-    lf_preview_source_uses_next_lf_frame: bool,
     frame_counters: (usize, usize),
 }
 
 impl Frame {
-    fn downsampling_shift_for_current_frame(&self) -> usize {
-        let header = &self.header;
-        if header.can_be_referenced
-            || header.needs_blending()
-            || header.has_patches()
-            || header.has_splines()
-            || header.has_noise()
-        {
-            return 0;
+    pub(super) fn direct_lf_frame_shift(
+        frame_header: &FrameHeader,
+        decoder_state: &DecoderState,
+    ) -> Option<u32> {
+        if frame_header.frame_type != FrameType::LFFrame || frame_header.lf_level == 0 {
+            return None;
         }
-        // LF-frame downsampling is only supported when its saved representation can
-        // also be used directly by the progressive LF preview. Otherwise retain the
-        // native frame grid for frames that may supply LF coefficients to a parent.
-        if header.frame_type == FrameType::LFFrame
-            && header.lf_level > 0
-            && (header.is_visible()
-                || header.upsampling != 1
-                || header.num_extra_channels != 0
-                || header.needs_extend(self.decoder_state.file_header.codestream_image_size())
-                || !self.decoder_state.file_header.image_metadata.xyb_encoded
-                || !self.decoder_state.file_header.image_metadata.extra_channel_info.is_empty())
-        {
-            return 0;
+        let lf_frame_ds_shift = decoder_state
+            .output_downsampling_shift
+            .saturating_sub(3 * frame_header.lf_level);
+        if lf_frame_ds_shift == 0 {
+            return None;
         }
-
-        // Annex F.1 scales a frame's dimensions by 2^(3 * lf_level) before output
-        // downsampling, so only the remaining shift applies to this frame's channels.
-        let base_shift = header.lf_level as usize * 3;
-        let mut shift = (self.decoder_state.output_downsampling_shift as usize)
-            .saturating_sub(base_shift);
-
-        // When all channels are upsampled by the same factor, that operation can be
-        // accounted for by the output downsampling instead of being performed first.
-        if header.upsampling > 1
-            && shift >= header.upsampling.ilog2() as usize
-            && header
-                .ec_upsampling
-                .iter()
-                .all(|&upsampling| upsampling == header.upsampling)
+        let metadata = &decoder_state.file_header.image_metadata;
+        if frame_header.is_visible()
+            || frame_header.upsampling != 1
+            || frame_header.needs_blending()
+            || frame_header.needs_extend(decoder_state.file_header.codestream_image_size())
+            || frame_header.has_patches()
+            || frame_header.has_splines()
+            || frame_header.has_noise()
+            || frame_header.can_be_referenced
+            || metadata.animation.is_some()
+            || decoder_state.reference_frames.iter().any(|r| r.is_some())
         {
-            shift -= header.upsampling.ilog2() as usize;
+            return None;
         }
-
-        // Modular squeeze pyramids can extend beyond the VarDCT LF grid, so keep
-        // the full requested shift here. VarDCT pass selection is capped separately.
-        shift
+        Some(lf_frame_ds_shift)
     }
 
-    pub(super) fn max_needed_vardct_passes(&self) -> usize {
-        if self.header.encoding != Encoding::VarDCT {
+    pub fn is_passthrough_lf_frame(&self) -> bool {
+        self.passthrough_lf_frame
+    }
+
+    pub fn downsampling_shift_for_current_frame(&self) -> usize {
+        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0 {
+            return Self::direct_lf_frame_shift(&self.header, &self.decoder_state).unwrap_or(0)
+                as usize;
+        }
+        if self.header.needs_full_resolution_save()
+            || self
+                .header
+                .needs_full_resolution_blending(self.decoder_state.extra_channel_info())
+        {
             return 0;
         }
-        let ds_shift = self.downsampling_shift_for_current_frame();
-        if ds_shift == 0 {
-            self.header.passes.num_passes as usize
-        } else if ds_shift >= 3 {
-            0
+        let upsampling_shift = self.header.upsampling.ilog2() as usize;
+        (self.decoder_state.output_downsampling_shift as usize).saturating_sub(upsampling_shift)
+    }
+
+    pub(super) fn lf_image_channel_shifts(&self) -> [(usize, usize); 3] {
+        if self.header.has_lf_frame() {
+            let slot = self.header.lf_level as usize;
+            let stored_shift = self.decoder_state.lf_frame_source_shifts[slot] as usize;
+            let rel_shift = stored_shift
+                .checked_sub(3 * self.header.lf_level as usize)
+                .unwrap_or(3);
+            [(rel_shift, rel_shift); 3]
         } else {
-            self.header
-                .passes
-                .num_passes_for_downsampling(1usize << ds_shift)
+            let base = self.header.upsampling.ilog2() as usize + 3;
+            std::array::from_fn(|c| (base + self.header.hshift(c), base + self.header.vshift(c)))
         }
+    }
+
+    pub(super) fn can_use_direct_lf_image(&self) -> bool {
+        if self.header.encoding != Encoding::VarDCT || self.render_pipeline.is_none() {
+            return false;
+        }
+        let lf_shifts = self.lf_image_channel_shifts();
+        (0..3).all(|c| {
+            let expected = self.expected_input_shift(c);
+            expected.0 >= lf_shifts[c].0 && expected.1 >= lf_shifts[c].1
+        })
+    }
+
+    pub(super) fn needs_epf_sigma(&self) -> bool {
+        if self.header.restoration_filter.epf_iters == 0 {
+            return false;
+        }
+        if Self::direct_lf_frame_shift(&self.header, &self.decoder_state).is_some() {
+            return false;
+        }
+        let upsampling_shift = self.header.upsampling.ilog2();
+        let feature_rendering_shift = self.header.feature_rendering_shift(
+            upsampling_shift,
+            self.decoder_state.output_downsampling_shift,
+            self.decoder_state.extra_channel_info(),
+        );
+        feature_rendering_shift == upsampling_shift
     }
 
     pub fn max_needed_passes(&self) -> usize {
+        if self.passthrough_lf_frame {
+            return 0;
+        }
         let num_passes = self.header.passes.num_passes as usize;
         let ds_shift = self.downsampling_shift_for_current_frame();
         if ds_shift == 0 {
             return num_passes;
         }
 
-        let modular_passes = (0..num_passes)
-            .rev()
-            .find(|&pass| {
-                self.lf_global
-                    .as_ref()
-                    .is_none_or(|lf_global| !lf_global.modular_global.hf_pass_is_empty(pass))
-            })
-            .map_or(0, |pass| pass + 1);
+        let modular_passes = if let Some(lf_global) = self.lf_global.as_ref() {
+            (0..num_passes)
+                .rev()
+                .find(|&pass| !lf_global.modular_global.hf_pass_is_empty(pass))
+                .map_or(0, |pass| pass + 1)
+        } else if self.header.encoding == Encoding::VarDCT && self.header.num_extra_channels == 0 {
+            0
+        } else {
+            num_passes
+        };
 
         if self.header.encoding == Encoding::VarDCT {
-            self.max_needed_vardct_passes().max(modular_passes)
+            let vardct_passes = if ds_shift >= 3 && self.can_use_direct_lf_image() {
+                0
+            } else {
+                self.header
+                    .passes
+                    .num_passes_for_downsampling(1usize << ds_shift)
+            };
+            vardct_passes.max(modular_passes)
         } else {
             modular_passes
         }
+    }
+
+    /// Number of VarDCT passes that must be decoded. Whenever a Modular HF extra-channel pass
+    /// follows VarDCT AC in the same `HfGroup` section, VarDCT AC must also be decoded up to
+    /// that pass to keep the `BitReader` aligned.
+    pub(super) fn max_needed_vardct_passes(&self) -> usize {
+        if self.header.encoding != Encoding::VarDCT {
+            return 0;
+        }
+        self.max_needed_passes()
+    }
+
+    pub fn need_hf_meta(&self) -> bool {
+        !self.passthrough_lf_frame
+            && self.header.encoding == Encoding::VarDCT
+            && self.max_needed_vardct_passes() > 0
+    }
+
+    /// Whether decoding `LfGlobal` first is needed before knowing which HF/LF sections can be
+    /// skipped (true for multi-section Modular or extra-channel frames when downsampling).
+    pub fn needs_lf_global_for_pass_pruning(&self) -> bool {
+        !self.passthrough_lf_frame
+            && self.header.num_toc_entries() > 1
+            && self.downsampling_shift_for_current_frame() > 0
+            && (self.header.encoding == Encoding::Modular || self.header.num_extra_channels > 0)
+    }
+
+    pub fn section_is_needed(&self, section: Section) -> bool {
+        if self.passthrough_lf_frame {
+            return false;
+        }
+        if self.header.num_toc_entries() == 1 {
+            return true;
+        }
+        match section {
+            Section::LfGlobal => true,
+            Section::Lf { .. } => {
+                if self.header.encoding == Encoding::VarDCT
+                    && self.header.has_lf_frame()
+                    && !self.need_hf_meta()
+                    && !self.needs_epf_sigma()
+                {
+                    if self.header.num_extra_channels == 0 {
+                        return false;
+                    }
+                    if let Some(lf_global) = self.lf_global.as_ref() {
+                        return !lf_global.modular_global.lf_section_is_empty();
+                    }
+                }
+                true
+            }
+            Section::HfGlobal => self.need_hf_meta(),
+            Section::Hf { pass, .. } => pass < self.max_needed_passes(),
+        }
+    }
+
+    pub fn is_lf_finalized(&self) -> bool {
+        self.lf_finalized
     }
 
     pub fn toc(&self) -> &Toc {
@@ -526,7 +607,7 @@ impl Frame {
 
         let is_lower_bound = !self.header.is_visible()
             && !(self.header.frame_type == FrameType::LFFrame
-                && self.header.lf_level > 0
+                && self.header.lf_level == 1
                 && target == JxlProgressiveStatus::Pass8x);
 
         let max_toc_idx = if !self.header.is_visible() {
@@ -621,14 +702,7 @@ impl Frame {
             )?;
         }
         // Set EPF sigma values to the correct values if we are doing EPF.
-        let upsampling_shift = self.header.upsampling.ilog2();
-        let feature_rendering_shift = self.header.feature_rendering_shift(
-            upsampling_shift,
-            self.decoder_state.output_downsampling_shift,
-            self.decoder_state.extra_channel_info(),
-        );
-        let can_render_features = feature_rendering_shift == upsampling_shift;
-        if self.header.restoration_filter.epf_iters > 0 && can_render_features {
+        if self.needs_epf_sigma() {
             self.epf_sigma.set(SigmaSource::new(
                 &self.header,
                 self.lf_global.as_ref().unwrap(),
@@ -636,18 +710,6 @@ impl Frame {
             )?);
         }
         self.lf_finalized = true;
-        if self.header.encoding == Encoding::VarDCT
-            && !self.header.needs_blending()
-            && !self.header.can_be_referenced
-            && !self.header.has_patches()
-            && !self.header.has_splines()
-            && !self.header.has_noise()
-            && self.header.num_extra_channels == 0
-            && self.header.upsampling == 1
-            && self.downsampling_shift_for_current_frame() >= 3
-        {
-            self.lf_preview_dirty_groups.extend(0..self.header.num_groups());
-        }
         if self.header.is_visible() && self.has_separate_8x_lf() {
             self.group_status.progressive_status = self
                 .group_status
@@ -678,33 +740,25 @@ impl Frame {
 
         if self.header.lf_level != 0 {
             let slot = (self.header.lf_level - 1) as usize;
-            self.decoder_state.lf_frame_uses_next_level[slot] = self.header.has_lf_frame();
-            if self.decoder_state.lf_preview_is_final && self.lf_preview_source_uses_next_lf_frame {
-                // The next LF frame already supplied the requested output. Retain the link
-                // so later frames can follow it, but do not store a redundant reconstruction.
-                self.decoder_state.lf_frames[slot] = None;
-                self.decoder_state.lf_frame_source_shifts[slot] = 0;
-                self.decoder_state.lf_frame_is_lf_image[slot] = false;
-                self.decoder_state.lf_frame_hshift[slot] = [0; 3];
-                self.decoder_state.lf_frame_vshift[slot] = [0; 3];
-                self.decoder_state.lf_frame_group_dim[slot] = 0;
-            } else if self.decoder_state.lf_preview_is_final && self.lf_preview_source_is_lf_image {
-                self.decoder_state.lf_frames[slot] = self.lf_image;
-                self.decoder_state.lf_frame_source_shifts[slot] = (3 * (self.header.lf_level + 1)) as u8;
-                self.decoder_state.lf_frame_is_lf_image[slot] = true;
-                self.decoder_state.lf_frame_hshift[slot] =
-                    std::array::from_fn(|c| self.header.hshift(c) as u8);
-                self.decoder_state.lf_frame_vshift[slot] =
-                    std::array::from_fn(|c| self.header.vshift(c) as u8);
-                self.decoder_state.lf_frame_group_dim[slot] = self.header.group_dim();
+            if self.passthrough_lf_frame {
+                let next_slot = self.header.lf_level as usize;
+                let cloned = self.decoder_state.lf_frames[next_slot]
+                    .as_ref()
+                    .map(|imgs| {
+                        Ok::<_, crate::error::Error>([
+                            imgs[0].try_clone()?,
+                            imgs[1].try_clone()?,
+                            imgs[2].try_clone()?,
+                        ])
+                    })
+                    .transpose()?;
+                self.decoder_state.lf_frames[slot] = cloned;
+                self.decoder_state.lf_frame_source_shifts[slot] =
+                    self.decoder_state.lf_frame_source_shifts[next_slot];
             } else {
                 self.decoder_state.lf_frames[slot] = self.lf_frame_data;
                 self.decoder_state.lf_frame_source_shifts[slot] =
                     self.lf_frame_data_source_shift as u8;
-                self.decoder_state.lf_frame_is_lf_image[slot] = false;
-                self.decoder_state.lf_frame_hshift[slot] = [0; 3];
-                self.decoder_state.lf_frame_vshift[slot] = [0; 3];
-                self.decoder_state.lf_frame_group_dim[slot] = 0;
             }
         }
         Ok(self.decoder_state)

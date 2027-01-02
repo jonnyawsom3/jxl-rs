@@ -24,7 +24,9 @@ use crate::headers::Orientation;
 use crate::headers::color_encoding::ColorSpace;
 use crate::headers::extra_channels::ExtraChannel;
 use crate::headers::frame_header::{BlendingMode, Encoding, FrameHeader, FrameType};
-use crate::image::{DataTypeTag, Image, ImageDataType, OwnedRawImage, Rect, box_average, box_average_2d};
+use crate::image::{
+    DataTypeTag, Image, ImageDataType, OwnedRawImage, Rect, box_average, box_average_2d,
+};
 #[cfg(test)]
 use crate::render::SimpleRenderPipeline;
 use crate::render::buffer_splitter::BufferSplitter;
@@ -104,6 +106,10 @@ impl Frame {
         (x as usize, y as usize)
     }
 
+    pub(super) fn is_channel_used(&self, channel: usize) -> bool {
+        pipeline!(self, p, p.used_channel_mask()[channel])
+    }
+
     pub(super) fn set_render_input<T: ImageDataType>(
         &self,
         channel: usize,
@@ -123,11 +129,10 @@ impl Frame {
         // If initial inputs don't match expected shift level, they are downsampled before being
         // fed into the pipeline, in order to handle this dynamicity.
         let expected_shift = self.expected_input_shift(channel);
-        let additional_shift = (
+        let additional_shift = match (
             expected_shift.0.checked_sub(decoded_shift.0),
             expected_shift.1.checked_sub(decoded_shift.1),
-        );
-        let additional_shift = match additional_shift {
+        ) {
             (Some(x), Some(y)) => (x, y),
             _ => panic!(
                 "Cannot downsample decoded input shift {decoded_shift:?} \
@@ -185,18 +190,14 @@ impl Frame {
                     .map(|y| source.row(y))
                     .collect();
                 if additional_shift.0 == additional_shift.1 {
-                    if additional_shift.0 == 0 {
-                        output.row(y).copy_from_slice(rows[0]);
-                    } else {
-                        box_average(
-                            T::DATA_TYPE_ID,
-                            &rows,
-                            additional_shift.0,
-                            None,
-                            false,
-                            output.row(y),
-                        );
-                    }
+                    box_average(
+                        T::DATA_TYPE_ID,
+                        &rows,
+                        additional_shift.0,
+                        None,
+                        false,
+                        output.row(y),
+                    );
                 } else {
                     box_average_2d(
                         T::DATA_TYPE_ID,
@@ -261,29 +262,15 @@ impl Frame {
         output_profile: &JxlColorProfile,
         parallel_runner: &mut dyn JxlParallelRunner,
     ) -> Result<bool> {
+        if !do_flush && groups.is_empty() {
+            // Nothing to do.
+            return Ok(false);
+        }
+
         if self.render_pipeline.is_none() || self.lf_global.is_none() {
             assert_eq!(groups.iter().map(|x| x.1.len()).sum::<usize>(), 0);
             // We don't yet have any output ready (as the pipeline would be initialized otherwise),
             // so exit without doing anything.
-            return Ok(false);
-        }
-
-        // VarDCT always has an LF representation at 1:8, even when the codestream
-        // has no dedicated LFFrame. Render that representation directly whenever it
-        // is sufficient for the requested output, before allocating full-resolution
-        // render buffers or scheduling any VarDCT upsampling/HF reconstruction.
-        let mut lf_preview_rendered = false;
-        if self.lf_finalized && self.header.encoding == Encoding::VarDCT {
-            if let Some(buffers) = api_buffers.as_deref_mut() {
-                lf_preview_rendered = self.maybe_preview_lf_frame(
-                    pixel_format,
-                    buffers,
-                    output_profile,
-                    parallel_runner,
-                )?;
-            }
-        }
-        if !do_flush && groups.is_empty() && !lf_preview_rendered {
             return Ok(false);
         }
 
@@ -349,32 +336,30 @@ impl Frame {
 
         let should_render_non_final = self.allow_rendering_before_last_pass() && do_flush;
         let max_passes = self.max_needed_passes();
+        let direct_lf_ds_shift = if max_passes == 0 && self.can_use_direct_lf_image() {
+            self.downsampling_shift_for_current_frame()
+        } else {
+            0
+        };
+
         let modular_global = &mut self.lf_global.as_mut().unwrap().modular_global;
-        let has_skipped_modular_channels = modular_global.has_skipped_modular_channels();
         modular_global.set_pipeline_used_channels(pipeline_mut!(self, p, p.used_channel_mask()));
 
         // STEP 1: figure out what modular buffers will be finalized during this decode, and mark them
         // as such.
-        let mut finished_skipped_groups = Vec::new();
         for (group, passes) in groups.iter() {
             self.group_status.need_vardct_flush.insert(*group);
             self.group_status.need_modular_flush.insert(*group);
-            let all_needed_done = max_passes == 0
-                || passes
-                    .last()
-                    .is_some_and(|x| x.0 + 1 >= max_passes);
             if self.header.encoding == Encoding::VarDCT {
-                let status = if all_needed_done {
-                    DataStatus::Final
-                } else {
-                    DataStatus::Partial
-                };
+                let status =
+                    if max_passes == 0 || passes.last().is_some_and(|x| x.0 + 1 >= max_passes) {
+                        DataStatus::Final
+                    } else {
+                        DataStatus::Partial
+                    };
                 for c in 0..3 {
                     self.group_status.update_status(*group, c, status);
                 }
-            }
-            if has_skipped_modular_channels && all_needed_done && !should_render_non_final {
-                finished_skipped_groups.push(*group);
             }
             for (pass, _) in passes.iter() {
                 modular_global.mark_final(2 + *pass, *group);
@@ -387,7 +372,7 @@ impl Frame {
                                     self.group_status.progressive_status.max(Some(s));
                             }
                         } else if self.header.frame_type == FrameType::LFFrame
-                            && self.header.lf_level > 0
+                            && self.header.lf_level == 1
                             && *pass + 1 == max_passes
                         {
                             self.group_status.progressive_status =
@@ -470,11 +455,6 @@ impl Frame {
                     modular_global.request_rerender(&self.header, group);
                 }
             }
-        } else {
-            for group in finished_skipped_groups {
-                self.group_status.need_modular_flush.remove(&group);
-                modular_global.request_rerender(&self.header, group);
-            }
         }
 
         let largest_group_area = (self.header.group_dim().min(self.header.size().0) as u64
@@ -486,7 +466,13 @@ impl Frame {
         if self.header.encoding == Encoding::VarDCT {
             for (group, _) in groups.iter() {
                 let sz = self.header.group_rect(*group).size;
-                weighted_work_area += 2 * (sz.0 as u64 * sz.1 as u64);
+                let area =
+                    sz.0.shrc(direct_lf_ds_shift) as u64 * sz.1.shrc(direct_lf_ds_shift) as u64;
+                weighted_work_area += if direct_lf_ds_shift > 0 {
+                    area
+                } else {
+                    2 * area
+                };
                 if self.group_status.channel_status[*group][0] == DataStatus::Final {
                     pipeline_mut!(self, p, p.mark_group_to_rerender(*group));
                 }
@@ -496,7 +482,6 @@ impl Frame {
         // STEP 3: Make sure modular_global is ready to run, and prepare the list of
         // all the decoding/rendering steps that we want to run.
         modular_global.prepare_render(&self.header, |g, c, is_final| {
-            let is_final = is_final || (has_skipped_modular_channels && !should_render_non_final);
             let sz = self.header.group_rect(g).size;
             weighted_work_area += sz.0 as u64 * sz.1 as u64;
             self.group_status.update_status(
@@ -572,7 +557,6 @@ impl Frame {
         // STEP 4: actually run the steps.
 
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
-            let complete = complete || (has_skipped_modular_channels && !should_render_non_final);
             self.set_modular_render_input(
                 chan,
                 group,
@@ -635,7 +619,7 @@ impl Frame {
         self.reference_frame_data = reference_frame_data;
         self.lf_frame_data = lf_frame_data;
 
-        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level > 0 {
+        if self.header.frame_type == FrameType::LFFrame && self.header.lf_level == 1 {
             let (gsx, gsy) = self.header.size_groups();
             let group_dim = self.header.group_dim();
             for r in &regions {
@@ -662,7 +646,6 @@ impl Frame {
             }
 
             if do_flush
-                && !self.decoder_state.lf_preview_is_final
                 && let Some(buffers) = api_buffers
                 && has_decoded_data
             {
@@ -672,9 +655,7 @@ impl Frame {
                     output_profile,
                     parallel_runner,
                 );
-            } else if self.group_status.incomplete_groups == 0
-                && !self.decoder_state.lf_preview_is_final
-            {
+            } else if self.group_status.incomplete_groups == 0 {
                 // If we are not requesting another flush at the end of the LF frame, we
                 // probably have a partial render. Ensure we re-render the LF frame when
                 // decoding the actual frame.
@@ -682,7 +663,7 @@ impl Frame {
             }
         }
 
-        Ok(rendered || lf_preview_rendered)
+        Ok(rendered)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,31 +685,11 @@ impl Frame {
         let needs_full_resolution_blending =
             frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
 
-        // LF frames can be saved directly on the requested lower-resolution grid.
-        // Modular squeeze averages already contain the coarse samples; VarDCT still
-        // reconstructs only the HF passes required for that grid before saving it.
-        let lf_frame_shift = frame_header.lf_level as u32 * 3;
-        let lf_frame_ds_shift = decoder_state
-            .output_downsampling_shift
-            .saturating_sub(lf_frame_shift);
-        let direct_lf_frame = frame_header.frame_type == FrameType::LFFrame
-            && frame_header.lf_level > 0
-            && !frame_header.is_visible()
-            && lf_frame_ds_shift > 0
-            && frame_header.upsampling == 1
-            && frame_header.num_extra_channels == 0
-            && !frame_header.needs_blending()
-            && !frame_header.needs_extend(decoder_state.file_header.codestream_image_size())
-            && !frame_header.has_patches()
-            && !frame_header.has_splines()
-            && !frame_header.has_noise()
-            && !frame_header.can_be_referenced
-            && decoder_state.file_header.image_metadata.xyb_encoded
-            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty();
+        let direct_lf_ds = Self::direct_lf_frame_shift(frame_header, decoder_state);
 
         // Holds how many downsampling levels are applied when the frame features are rendered.
-        let feature_rendering_shift = if direct_lf_frame {
-            upsampling_shift + lf_frame_ds_shift
+        let feature_rendering_shift = if let Some(lf_ds) = direct_lf_ds {
+            upsampling_shift + lf_ds
         } else {
             frame_header.feature_rendering_shift(
                 upsampling_shift,
@@ -738,19 +699,15 @@ impl Frame {
         };
         let can_render_features = feature_rendering_shift == upsampling_shift;
 
-        // LF frame references normally need a full-resolution save. When a supported LF frame
-        // is decoded directly at the requested output grid, preserve that grid instead.
+        // Skip output downsampling if the frame is saved before blending, and it is not visible,
+        // except when an LF frame can be decoded directly at the requested downsampled grid.
         let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
-            if direct_lf_frame {
-                lf_frame_ds_shift
-            } else {
-                0
-            }
+            direct_lf_ds.unwrap_or(0)
         } else {
             decoder_state.output_downsampling_shift
         };
         let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
-            if direct_lf_frame {
+            if direct_lf_ds.is_some() {
                 output_shift
             } else {
                 0
@@ -1269,6 +1226,9 @@ impl Frame {
         pixel_format: &JxlPixelFormat,
         output_profile: &JxlColorProfile,
     ) -> Result<()> {
+        if self.passthrough_lf_frame {
+            return Ok(());
+        }
         #[cfg(test)]
         let render_pipeline = if self.use_simple_pipeline {
             Self::build_render_pipeline::<SimpleRenderPipeline>(

@@ -51,9 +51,6 @@ struct ChannelInfo {
     // width, height
     size: (usize, usize),
     shift: Option<(usize, usize)>, // None for meta-channels
-    // The channel grid before any Squeeze transforms. This preserves the chroma
-    // sampling baseline when deciding whether a squeeze residual is averaged out.
-    origin_shift: Option<(usize, usize)>,
     bit_depth: BitDepth,
     followed_by_palette: bool,
 }
@@ -258,12 +255,10 @@ pub struct FullModularImage {
     // List of buffer indices of the channels of the modular image encoded in each kind of section.
     // In order, LfGlobal, LfGroup, HfGroup(pass 0), ..., HfGroup(last pass).
     section_buffer_indices: Vec<Vec<usize>>,
-    // Number of leading buffers in each section that can be decoded without processing
-    // any later channel. Skipped squeeze residuals may also be interleaved with retained
-    // channels, in which case the full substream is parsed and their buffers are discarded.
+    // Number of leading buffers in each section that must be decoded; trailing skipped buffers
+    // can be omitted when nothing follows this substream in the same BitReader.
     section_read_counts: Vec<usize>,
     section_read_masks: Vec<Vec<bool>>,
-    has_skipped_modular_channels: bool,
     can_do_partial_render: bool,
     can_do_early_partial_render: bool,
     needed_section0_channels_for_early_render: usize,
@@ -315,8 +310,10 @@ impl FullModularImage {
             .is_none_or(|mask| !mask.iter().any(|&keep| keep))
     }
 
-    pub fn has_skipped_modular_channels(&self) -> bool {
-        self.has_skipped_modular_channels
+    pub fn lf_section_is_empty(&self) -> bool {
+        self.section_read_masks
+            .get(1)
+            .is_none_or(|mask| !mask.iter().any(|&keep| keep))
     }
 
     pub fn set_pipeline_used_channels(&mut self, used: &[bool]) {
@@ -334,7 +331,7 @@ impl FullModularImage {
         sample_limit: Option<usize>,
         storage: ModularStorage,
         level5_limits: bool,
-        ds_shift: usize,
+        target_shifts: Option<&[(usize, usize)]>,
     ) -> Result<Self> {
         let mut channels = vec![];
         for c in 0..modular_color_channels {
@@ -344,7 +341,6 @@ impl FullModularImage {
                 output_channel_idx: Some(c),
                 size: (size.0.div_ceil(1 << shift.0), size.1.div_ceil(1 << shift.1)),
                 shift: Some(shift),
-                origin_shift: Some(shift),
                 bit_depth: image_metadata.bit_depth,
                 followed_by_palette: false,
             });
@@ -366,7 +362,6 @@ impl FullModularImage {
                 output_channel_idx: Some(3 + idx),
                 size,
                 shift: Some((shift, shift)),
-                origin_shift: Some((shift, shift)),
                 bit_depth: image_metadata.bit_depth,
                 followed_by_palette: false,
             });
@@ -387,7 +382,6 @@ impl FullModularImage {
                 section_buffer_indices: vec![vec![]; num_sections],
                 section_read_counts: vec![0; num_sections],
                 section_read_masks: vec![vec![]; num_sections],
-                has_skipped_modular_channels: false,
                 can_do_partial_render: true,
                 can_do_early_partial_render: false,
                 needed_section0_channels_for_early_render: 0,
@@ -422,15 +416,18 @@ impl FullModularImage {
 
         let max_palette_samples = sample_limit.unwrap_or(usize::MAX);
 
-        let (mut buffer_info, transform_steps, needed_buffers) =
-            transforms::meta_apply::meta_apply_transforms(
-                &channels,
-                &header,
-                max_palette_samples,
-                storage,
-                level5_limits,
-                ds_shift,
-            )?;
+        let transforms::meta_apply::MetaApplyResult {
+            mut buffer_info,
+            transform_steps,
+            needed_buffers,
+        } = transforms::meta_apply::meta_apply_transforms(
+            &channels,
+            &header,
+            max_palette_samples,
+            storage,
+            level5_limits,
+            target_shifts,
+        )?;
 
         // Assign each (channel, group) pair present in the bitstream to the section in which it
         // will be decoded.
@@ -573,7 +570,7 @@ impl FullModularImage {
 
         let can_do_partial_render = !has_problematic_palette_transform && !has_small_group_tiles;
 
-        let mut section_read_masks: Vec<Vec<bool>> = section_buffer_indices
+        let section_read_masks: Vec<Vec<bool>> = section_buffer_indices
             .iter()
             .map(|indices| {
                 indices
@@ -586,17 +583,14 @@ impl FullModularImage {
                     .collect()
             })
             .collect();
-        let mut section_read_counts: Vec<usize> =
-            section_read_masks.iter().map(Vec::len).collect();
-        let mut has_skipped_modular_channels = false;
-        for (section_id, mask) in section_read_masks.iter_mut().enumerate() {
-            has_skipped_modular_channels |= mask.iter().any(|&keep| !keep);
-            while section_read_counts[section_id] > 0
-                && !mask[section_read_counts[section_id] - 1]
-            {
-                section_read_counts[section_id] -= 1;
-            }
-        }
+        let section_read_counts: Vec<usize> = section_read_masks
+            .iter()
+            .map(|mask| {
+                mask.iter()
+                    .rposition(|&keep| keep)
+                    .map_or(0, |last| last + 1)
+            })
+            .collect();
 
         Ok(FullModularImage {
             buffer_info,
@@ -604,7 +598,6 @@ impl FullModularImage {
             section_buffer_indices,
             section_read_counts,
             section_read_masks,
-            has_skipped_modular_channels,
             can_do_partial_render,
             can_do_early_partial_render: can_do_partial_render && has_squeeze_transform,
             needed_section0_channels_for_early_render: num_channels + num_meta_channels,
@@ -630,29 +623,35 @@ impl FullModularImage {
         global_tree: &Option<Tree>,
         br: &mut BitReader,
         allow_partial: bool,
+        allow_early_stop: bool,
     ) -> Result<bool> {
         let allow_partial = allow_partial && self.can_do_early_partial_render;
         let mut decoded_if_partial = 0;
         let all_indices = &self.section_buffer_indices[0];
         let read_mask = &self.section_read_masks[0];
         let read_count = self.section_read_counts[0];
-        let full_substream_info = if read_count < all_indices.len() {
-            Some(all_indices.iter().fold(
-                (0usize, 0usize),
-                |(samples, width), &buffer| {
-                    let size = self.buffer_info[buffer].buffer_grid[0].size;
-                    if size.0 == 0 || size.1 == 0 {
-                        (samples, width)
-                    } else {
-                        (samples + size.0 * size.1, width.max(size.0))
-                    }
-                },
-            ))
+        let use_prefix = allow_early_stop && read_count < all_indices.len();
+        let full_substream_info = if use_prefix {
+            Some(
+                all_indices
+                    .iter()
+                    .fold((0usize, 0usize), |(samples, width), &buffer| {
+                        let size = self.buffer_info[buffer].buffer_grid[0].size;
+                        if size.0 == 0 || size.1 == 0 {
+                            (samples, width)
+                        } else {
+                            (samples + size.0 * size.1, width.max(size.0))
+                        }
+                    }),
+            )
         } else {
             None
         };
-
-        let decode_indices = &all_indices[..read_count];
+        let decode_indices = if use_prefix {
+            &all_indices[..read_count]
+        } else {
+            all_indices.as_slice()
+        };
         let mut scratch = self.recycler.modular_scratch.get();
         let ret = with_buffers(
             &self.buffer_info,
@@ -677,17 +676,17 @@ impl FullModularImage {
         );
         drop(scratch);
 
-        let total_buffers = all_indices.len();
+        let expected_decoded = decode_indices.len();
         let num_decoded = match (ret, allow_partial) {
-            // Only the retained prefix needs to be decoded. Skipped suffix channels are
-            // intentionally absent from this output resolution.
-            (Ok(_), _) => read_count,
+            // Decoded section completely (or the full retained prefix).
+            (Ok(_), _) => expected_decoded,
             (Err(_), true) => decoded_if_partial,
-            (Err(e), false) => return Err(e),
+            (Err(e), false) => {
+                return Err(e);
+            }
         };
 
-        // Drop any interleaved squeeze residuals that were parsed only to preserve the
-        // channel sequence. The retained buffers remain available to the transform graph.
+        // Drop any interleaved or full-stream skipped buffers so they don't linger in memory.
         for (&buffer, &keep) in all_indices.iter().zip(read_mask) {
             if !keep {
                 let grid = &self.buffer_info[buffer].buffer_grid[0];
@@ -697,13 +696,9 @@ impl FullModularImage {
             }
         }
 
-        // Avoid green martians.
-        self.has_decoded_data.fetch_or(
-            num_decoded >= self.needed_section0_channels_for_early_render && num_decoded > 0,
-            Ordering::Relaxed,
-        );
-
         if num_decoded >= read_count {
+            self.has_decoded_data
+                .fetch_or(read_count > 0, Ordering::Relaxed);
             self.mark_final(0, 0);
             self.delayed_ready_sections
                 .try_lock()
@@ -713,6 +708,12 @@ impl FullModularImage {
             // at least once per decode.
             return Ok(true);
         }
+
+        // Avoid green martians during partial decode.
+        self.has_decoded_data.fetch_or(
+            num_decoded >= self.needed_section0_channels_for_early_render && num_decoded > 0,
+            Ordering::Relaxed,
+        );
 
         let mut need_rerender = false;
         for (&buffer, &keep) in all_indices.iter().zip(read_mask).take(num_decoded) {
@@ -730,7 +731,6 @@ impl FullModularImage {
             // decoded all the sections. Thus, mark the sections as partially decoded.
             buf.data_status = DataStatus::Partial;
         }
-        debug_assert!(num_decoded <= total_buffers);
         Ok(need_rerender)
     }
 
@@ -746,6 +746,7 @@ impl FullModularImage {
         frame_header: &FrameHeader,
         global_tree: &Option<Tree>,
         br: &mut BitReader,
+        allow_early_stop: bool,
         pass_to_pipeline: Option<
             &dyn Fn(usize, usize, bool, (usize, usize), OwnedRawImage) -> Result<()>,
         >,
@@ -767,7 +768,7 @@ impl FullModularImage {
         let all_indices = &self.section_buffer_indices[section_id];
         let read_mask = &self.section_read_masks[section_id];
         let read_count = self.section_read_counts[section_id];
-        if !read_mask.iter().any(|&keep| keep) {
+        if allow_early_stop && read_count == 0 {
             if let Some(pass_to_pipeline) = pass_to_pipeline {
                 return self.run_transforms(frame_header, pass_to_pipeline);
             }
@@ -775,30 +776,38 @@ impl FullModularImage {
         }
 
         let mut scratch = self.recycler.modular_scratch.get();
-        let can_decode_prefix = read_count < all_indices.len()
-            && read_mask[..read_count].iter().all(|&keep| keep)
-            && read_mask[read_count..].iter().all(|&keep| !keep);
+        let can_decode_prefix = allow_early_stop && read_count < all_indices.len();
         if can_decode_prefix {
-            let is_all_empty = all_indices.iter().all(|&b| {
+            let prefix_all_empty = all_indices[..read_count].iter().all(|&b| {
                 let size = self.buffer_info[b].buffer_grid[grid].size;
                 size.0 == 0 || size.1 == 0
             });
-            if !is_all_empty {
+            if prefix_all_empty {
+                // Still initialize empty ModularChannel entries so downstream squeeze steps
+                // see zero-sized buffers rather than `None`.
+                with_buffers(
+                    &self.buffer_info,
+                    &all_indices[..read_count],
+                    grid,
+                    &self.recycler,
+                    |_| Ok(()),
+                )?;
+            } else {
                 let mut peek_br = br.clone();
                 let header = GroupHeader::read(&mut peek_br)?;
                 if header.transforms.is_empty() {
                     *br = peek_br;
-                    let (full_num_samples, full_image_width) = all_indices.iter().fold(
-                        (0usize, 0usize),
-                        |(samples, width), &b| {
-                            let size = self.buffer_info[b].buffer_grid[grid].size;
-                            if size.0 == 0 || size.1 == 0 {
-                                (samples, width)
-                            } else {
-                                (samples + size.0 * size.1, width.max(size.0))
-                            }
-                        },
-                    );
+                    let full_substream_info =
+                        all_indices
+                            .iter()
+                            .fold((0usize, 0usize), |(samples, width), &b| {
+                                let size = self.buffer_info[b].buffer_grid[grid].size;
+                                if size.0 == 0 || size.1 == 0 {
+                                    (samples, width)
+                                } else {
+                                    (samples + size.0 * size.1, width.max(size.0))
+                                }
+                            });
                     with_buffers(
                         &self.buffer_info,
                         &all_indices[..read_count],
@@ -816,14 +825,12 @@ impl FullModularImage {
                                 &mut scratch,
                                 &self.recycler,
                                 self.level5_limits,
-                                Some((full_num_samples, full_image_width)),
+                                Some(full_substream_info),
                             )?;
                             Ok(())
                         },
                     )?;
                 } else {
-                    // Local transforms and interleaved squeeze residuals require the full
-                    // channel list to preserve the bitstream's channel numbering.
                     with_buffers(
                         &self.buffer_info,
                         all_indices,
@@ -875,16 +882,16 @@ impl FullModularImage {
         drop(scratch);
 
         for (&buffer, &keep) in all_indices.iter().zip(read_mask) {
-            let grid = &self.buffer_info[buffer].buffer_grid[grid];
+            let buf_grid = &self.buffer_info[buffer].buffer_grid[grid];
             if keep {
-                grid.extract_needed_borders(self.storage, &self.recycler)?;
-            } else if let Some(chan) = grid.data.try_write().unwrap().take() {
+                buf_grid.extract_needed_borders(self.storage, &self.recycler)?;
+            } else if let Some(chan) = buf_grid.data.try_write().unwrap().take() {
                 self.recycler.recycle_raw_buffer(chan.data);
             }
         }
 
         self.has_decoded_data
-            .fetch_or(read_mask.iter().any(|&keep| keep), Ordering::Relaxed);
+            .fetch_or(read_count > 0, Ordering::Relaxed);
 
         if section_id == 1 {
             self.delayed_ready_sections
@@ -1130,7 +1137,7 @@ impl FullModularImage {
 fn dequant_lf(
     r: Rect,
     lf: &mut [OutputChannelRef],
-    quant_lf: &mut OutputChannelRef,
+    quant_lf: Option<&mut OutputChannelRef>,
     input: [RawImageRect<'_>; 3],
     storage: ModularStorage,
     color_correlation_params: &ColorCorrelationParams,
@@ -1173,7 +1180,7 @@ fn dequant_lf(
 fn dequant_lf_impl<T: ImageDataType + Into<i32> + Copy>(
     r: Rect,
     lf: &mut [OutputChannelRef],
-    quant_lf: &mut OutputChannelRef,
+    quant_lf: Option<&mut OutputChannelRef>,
     input: [ImageRect<'_, T>; 3],
     color_correlation_params: &ColorCorrelationParams,
     quant_params: &QuantizerParams,
@@ -1228,35 +1235,37 @@ fn dequant_lf_impl<T: ImageDataType + Into<i32> + Copy>(
             }
         }
     }
-    if bctx.num_lf_contexts <= 1 {
-        for y in 0..r.size.1 {
-            quant_lf.typed_row_mut::<u8>(y)[..r.size.0].fill(0);
-        }
-    } else {
-        for y in 0..r.size.1 {
-            let qlf_row_val = quant_lf.typed_row_mut::<u8>(y);
-            let quant_row_x = input[1].row(y >> frame_header.vshift(0));
-            let quant_row_y = input[0].row(y >> frame_header.vshift(1));
-            let quant_row_b = input[2].row(y >> frame_header.vshift(2));
-            for x in 0..r.size.0 {
-                let bucket_x = bctx.lf_thresholds[0]
-                    .iter()
-                    .filter(|&t| quant_row_x[x >> frame_header.hshift(0)].into() > *t)
-                    .count();
-                let bucket_y = bctx.lf_thresholds[1]
-                    .iter()
-                    .filter(|&t| quant_row_y[x >> frame_header.hshift(1)].into() > *t)
-                    .count();
-                let bucket_b = bctx.lf_thresholds[2]
-                    .iter()
-                    .filter(|&t| quant_row_b[x >> frame_header.hshift(2)].into() > *t)
-                    .count();
-                let mut bucket = bucket_x;
-                bucket *= bctx.lf_thresholds[2].len() + 1;
-                bucket += bucket_b;
-                bucket *= bctx.lf_thresholds[1].len() + 1;
-                bucket += bucket_y;
-                qlf_row_val[x] = bucket as u8;
+    if let Some(quant_lf) = quant_lf {
+        if bctx.num_lf_contexts <= 1 {
+            for y in 0..r.size.1 {
+                quant_lf.typed_row_mut::<u8>(y)[..r.size.0].fill(0);
+            }
+        } else {
+            for y in 0..r.size.1 {
+                let qlf_row_val = quant_lf.typed_row_mut::<u8>(y);
+                let quant_row_x = input[1].row(y >> frame_header.vshift(0));
+                let quant_row_y = input[0].row(y >> frame_header.vshift(1));
+                let quant_row_b = input[2].row(y >> frame_header.vshift(2));
+                for x in 0..r.size.0 {
+                    let bucket_x = bctx.lf_thresholds[0]
+                        .iter()
+                        .filter(|&t| quant_row_x[x >> frame_header.hshift(0)].into() > *t)
+                        .count();
+                    let bucket_y = bctx.lf_thresholds[1]
+                        .iter()
+                        .filter(|&t| quant_row_y[x >> frame_header.hshift(1)].into() > *t)
+                        .count();
+                    let bucket_b = bctx.lf_thresholds[2]
+                        .iter()
+                        .filter(|&t| quant_row_b[x >> frame_header.hshift(2)].into() > *t)
+                        .count();
+                    let mut bucket = bucket_x;
+                    bucket *= bctx.lf_thresholds[2].len() + 1;
+                    bucket += bucket_b;
+                    bucket *= bctx.lf_thresholds[1].len() + 1;
+                    bucket += bucket_y;
+                    qlf_row_val[x] = bucket as u8;
+                }
             }
         }
     }
@@ -1274,7 +1283,7 @@ pub(super) fn decode_vardct_lf(
     lf_quant: &LfQuantFactors,
     bctx: &BlockContextMap,
     lf: &mut [OutputChannelRef],
-    quant_lf: &mut OutputChannelRef,
+    quant_lf: Option<&mut OutputChannelRef>,
     br: &mut BitReader,
     storage: ModularStorage,
     recycler: &BufferRecycler,

@@ -1057,4 +1057,30 @@ mod test_frame_header {
             ));
         }
     }
+
+    #[test]
+    fn test_num_passes_for_downsampling() {
+        let passes = Passes {
+            num_passes: 3,
+            num_ds: 2,
+            shift: vec![3, 2, 0],
+            downsample: vec![4, 2],
+            last_pass: vec![0, 1],
+        };
+        assert_eq!(passes.num_passes_for_downsampling(1), 3);
+        assert_eq!(passes.num_passes_for_downsampling(2), 2);
+        assert_eq!(passes.num_passes_for_downsampling(4), 1);
+        assert_eq!(passes.num_passes_for_downsampling(8), 1);
+
+        let single_ds = Passes {
+            num_passes: 2,
+            num_ds: 1,
+            shift: vec![0, 0],
+            downsample: vec![4],
+            last_pass: vec![0],
+        };
+        assert_eq!(single_ds.num_passes_for_downsampling(1), 2);
+        assert_eq!(single_ds.num_passes_for_downsampling(2), 2);
+        assert_eq!(single_ds.num_passes_for_downsampling(4), 1);
+    }
 }

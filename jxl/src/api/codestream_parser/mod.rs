@@ -504,22 +504,26 @@ impl CodestreamParser {
                         self.frame_info
                             .skip_sections(input, &mut self.local_buffer)?;
                     } else {
-                        self.frame_info
-                            .fill_sections(input, &mut self.local_buffer)?;
+                        loop {
+                            let paused_for_lf_global = self
+                                .frame_info
+                                .fill_sections(input, &mut self.local_buffer)?;
 
-                        match self.frame_info.process_sections(
-                            (process_mode == ProcessMode::Process)
-                                .then_some(output_buffers.as_deref_mut())
-                                .flatten(),
-                            self.output_color_profile.as_ref().unwrap(),
-                            self.pixel_format.as_ref().unwrap(),
-                            parallel_runner,
-                        ) {
-                            Ok(None) => Ok(()),
-                            Ok(Some(missing)) => Err(Error::OutOfBounds(missing)),
-                            Err(Error::OutOfBounds(_)) => Err(Error::SectionTooShort),
-                            Err(err) => Err(err),
-                        }?;
+                            match self.frame_info.process_sections(
+                                (process_mode == ProcessMode::Process)
+                                    .then_some(output_buffers.as_deref_mut())
+                                    .flatten(),
+                                self.output_color_profile.as_ref().unwrap(),
+                                self.pixel_format.as_ref().unwrap(),
+                                parallel_runner,
+                            ) {
+                                Ok(None) => break,
+                                Ok(Some(_)) if paused_for_lf_global => continue,
+                                Ok(Some(missing)) => return Err(Error::OutOfBounds(missing)),
+                                Err(Error::OutOfBounds(_)) => return Err(Error::SectionTooShort),
+                                Err(err) => return Err(err),
+                            }
+                        }
                     }
 
                     let header = self.frame_info.current_frame_header().unwrap();

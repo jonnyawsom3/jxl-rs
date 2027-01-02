@@ -2362,3 +2362,76 @@ fn test_vardct_multipass_use_i16_sum_bound() {
     let frames = decode::<u8>(data, params).unwrap();
     assert_eq!(&frames[0][0].row(0)[..6], &[255; 6]);
 }
+
+#[test]
+fn test_downsampling_shift_range_and_high_shifts() {
+    let mut dec = JxlDecoder::new(JxlDecoderOptions::default());
+    for shift in 0..=6 {
+        assert!(dec.set_downsampling_shift(shift).is_ok());
+    }
+    assert!(matches!(
+        dec.set_downsampling_shift(7),
+        Err(Error::InvalidOutputDownsamplingShift(7))
+    ));
+
+    let test_files = [
+        "resources/test/progressive_ac.jxl",
+        "resources/test/conformance_test_images/progressive.jxl",
+        "resources/test/green_queen_vardct_e3.jxl",
+        "resources/test/green_queen_modular_e3.jxl",
+        "resources/test/squeeze_2049x257_corner_patch.jxl",
+        "resources/test/upsampled_alpha.jxl",
+        "resources/test/red_420.jxl",
+        "resources/test/red_422.jxl",
+        "resources/test/has_permutation_with_container.jxl",
+        "resources/test/oddsize_ups.jxl",
+    ];
+
+    for file_path in test_files {
+        let data = std::fs::read(file_path).unwrap();
+        let path = std::path::Path::new(file_path);
+        for shift in [1u8, 2, 3, 4, 5, 6] {
+            let oneshot = decode::<f32>(
+                &data,
+                DecodeParams {
+                    downsampling_shift: shift,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let simple = decode::<f32>(
+                &data,
+                DecodeParams {
+                    use_simple_pipeline: true,
+                    downsampling_shift: shift,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(oneshot.len(), simple.len());
+            for (fc, (f, sf)) in oneshot.iter().zip(&simple).enumerate() {
+                crate::tests::decode::compare_frames(path, fc, f, sf);
+            }
+
+            // Verify incremental chunked streaming with flushing matches one-shot decode.
+            let streamed = decode::<f32>(
+                &data,
+                DecodeParams {
+                    downsampling_shift: shift,
+                    chunk_size: 257,
+                    do_flush: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(oneshot.len(), streamed.len());
+            for (fc, (f, st)) in oneshot.iter().zip(&streamed).enumerate() {
+                crate::tests::decode::compare_frames(path, fc, f, st);
+            }
+
+            if shift >= 4 {
+                crate::tests::compare_crop::run(&data, shift);
+            }
+        }
+    }
+}

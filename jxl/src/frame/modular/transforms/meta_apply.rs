@@ -25,19 +25,21 @@ use crate::util::tracing_wrappers::*;
 
 fn step_io(step: &TransformStep) -> (Vec<usize>, Vec<usize>) {
     match step {
-        TransformStep::Rct { buf_in, buf_out, .. } => {
-            (buf_in.to_vec(), buf_out.to_vec())
-        }
+        TransformStep::Rct {
+            buf_in, buf_out, ..
+        } => (buf_in.to_vec(), buf_out.to_vec()),
         TransformStep::Palette {
             buf_in,
             buf_pal,
             buf_out,
             ..
         } => (vec![*buf_in, *buf_pal], buf_out.clone()),
-        TransformStep::HSqueeze { buf_in, buf_out, .. }
-        | TransformStep::VSqueeze { buf_in, buf_out, .. } => {
-            (buf_in.to_vec(), vec![*buf_out])
+        TransformStep::HSqueeze {
+            buf_in, buf_out, ..
         }
+        | TransformStep::VSqueeze {
+            buf_in, buf_out, ..
+        } => (buf_in.to_vec(), vec![*buf_out]),
         TransformStep::Output { .. } => unreachable!(),
     }
 }
@@ -49,45 +51,32 @@ fn resolve_alias(mut buffer: usize, aliases: &[Option<usize>]) -> usize {
     buffer
 }
 
-fn squeeze_residual_is_averaged_out(
-    residual_shift: Option<(usize, usize)>,
-    origin_shift: Option<(usize, usize)>,
-    horizontal: bool,
-    ds_shift: usize,
-) -> bool {
-    let axis_shift = |shift: (usize, usize)| if horizontal { shift.0 } else { shift.1 };
-    residual_shift.zip(origin_shift).is_some_and(|(residual, origin)| {
-        axis_shift(residual) <= axis_shift(origin) + ds_shift
-    })
+fn merge_target_shift(slot: &mut Option<(usize, usize)>, incoming: Option<(usize, usize)>) {
+    match (*slot, incoming) {
+        (_, None) => {}
+        (None, Some(t)) => *slot = Some(t),
+        (Some(a), Some(b)) => *slot = Some((a.0.min(b.0), a.1.min(b.1))),
+    }
 }
 
-fn channel_matches_downsampled_grid(
-    source: ChannelInfo,
-    candidate: ChannelInfo,
-    ds_shift: usize,
+fn squeeze_residual_is_averaged_out(
+    residual_shift: Option<(usize, usize)>,
+    target_shift: Option<(usize, usize)>,
+    horizontal: bool,
 ) -> bool {
-    let Some(source_shift) = source.shift else {
-        return false;
-    };
-    let factor = 1usize << ds_shift;
-    let expected_size = (
-        source.size.0.div_ceil(factor),
-        source.size.1.div_ceil(factor),
-    );
-    let expected_shift = (
-        source_shift.0 + ds_shift,
-        source_shift.1 + ds_shift,
-    );
-
-    candidate.size == expected_size
-        && candidate.shift == Some(expected_shift)
-        && candidate.origin_shift == source.origin_shift
+    residual_shift.zip(target_shift).is_some_and(
+        |(r, t)| {
+            if horizontal { r.0 <= t.0 } else { r.1 <= t.1 }
+        },
+    )
 }
 
 fn remap_step(step: &mut TransformStep, aliases: &[Option<usize>]) {
     let remap = |buffer: &mut usize| *buffer = resolve_alias(*buffer, aliases);
     match step {
-        TransformStep::Rct { buf_in, buf_out, .. } => {
+        TransformStep::Rct {
+            buf_in, buf_out, ..
+        } => {
             for buffer in buf_in.iter_mut().chain(buf_out.iter_mut()) {
                 remap(buffer);
             }
@@ -104,8 +93,12 @@ fn remap_step(step: &mut TransformStep, aliases: &[Option<usize>]) {
                 remap(buffer);
             }
         }
-        TransformStep::HSqueeze { buf_in, buf_out, .. }
-        | TransformStep::VSqueeze { buf_in, buf_out, .. } => {
+        TransformStep::HSqueeze {
+            buf_in, buf_out, ..
+        }
+        | TransformStep::VSqueeze {
+            buf_in, buf_out, ..
+        } => {
             for buffer in buf_in {
                 remap(buffer);
             }
@@ -117,13 +110,14 @@ fn remap_step(step: &mut TransformStep, aliases: &[Option<usize>]) {
 
 fn update_output_info(buffer_info: &mut [ModularBufferInfo], step: &TransformStep) {
     match step {
-        TransformStep::Rct { buf_in, buf_out, .. } => {
+        TransformStep::Rct {
+            buf_in, buf_out, ..
+        } => {
             for (&input, &output) in buf_in.iter().zip(buf_out) {
                 let input_info = buffer_info[input].info;
                 let output_info = &mut buffer_info[output].info;
                 output_info.size = input_info.size;
                 output_info.shift = input_info.shift;
-                output_info.origin_shift = input_info.origin_shift;
             }
         }
         TransformStep::Palette {
@@ -134,7 +128,6 @@ fn update_output_info(buffer_info: &mut [ModularBufferInfo], step: &TransformSte
                 let output_info = &mut buffer_info[output].info;
                 output_info.size = input_info.size;
                 output_info.shift = input_info.shift;
-                output_info.origin_shift = input_info.origin_shift;
             }
         }
         TransformStep::HSqueeze {
@@ -159,20 +152,17 @@ fn update_output_info(buffer_info: &mut [ModularBufferInfo], step: &TransformSte
             } else {
                 (avg.size.0, avg.size.1 + residual.size.1)
             };
-            output.origin_shift = avg.origin_shift;
         }
         TransformStep::Output { .. } => unreachable!(),
     }
 }
 
-/// Replaces inverse squeeze steps that cannot affect the requested output with their
-/// average-channel input. The residual is still retained if another required transform
-/// consumes it. This is a dependency-graph operation, rather than a blanket rule based
-/// only on the residual's position in the coded channel list.
+/// Replaces inverse squeeze steps that are averaged out by the requested per-channel
+/// output shift (`target_shifts`) with their average-channel input.
 fn prune_squeeze_dependencies(
     buffer_info: &mut [ModularBufferInfo],
     transform_steps: Vec<TransformStep>,
-    ds_shift: usize,
+    target_shifts: &[(usize, usize)],
 ) -> (Vec<TransformStep>, HashSet<usize>) {
     let original_info: Vec<_> = buffer_info.iter().map(|info| info.info).collect();
     let output_channels: Vec<_> = buffer_info
@@ -181,12 +171,86 @@ fn prune_squeeze_dependencies(
         .filter_map(|(idx, info)| info.info.output_channel_idx.map(|channel| (idx, channel)))
         .collect();
 
+    // Determine each initial channel's deepest squeeze average shift so that color channels
+    // (e.g. default_squeeze with an extra 4:2:0 preview squeeze on chroma) are capped to a
+    // common achievable shift delta and never leave chroma coarser than luma.
+    let mut deepest_avg: Vec<usize> = (0..buffer_info.len()).collect();
+    for step in &transform_steps {
+        match step {
+            TransformStep::Rct {
+                buf_in, buf_out, ..
+            } => {
+                for (&inp, &out) in buf_in.iter().zip(buf_out) {
+                    for slot in &mut deepest_avg[..target_shifts.len()] {
+                        if *slot == out {
+                            *slot = inp;
+                        }
+                    }
+                }
+            }
+            TransformStep::HSqueeze {
+                buf_in, buf_out, ..
+            }
+            | TransformStep::VSqueeze {
+                buf_in, buf_out, ..
+            } => {
+                for slot in &mut deepest_avg[..target_shifts.len()] {
+                    if *slot == *buf_out {
+                        *slot = buf_in[0];
+                    }
+                }
+            }
+            TransformStep::Palette { .. } | TransformStep::Output { .. } => {}
+        }
+    }
+
+    let mut effective_targets: Vec<(usize, usize)> = target_shifts
+        .iter()
+        .enumerate()
+        .map(|(i, &(tx, ty))| {
+            let max_shift = buffer_info[deepest_avg[i]].info.shift.unwrap_or((tx, ty));
+            let orig_shift = original_info[i].shift.unwrap_or((0, 0));
+            (
+                tx.min(max_shift.0).max(orig_shift.0),
+                ty.min(max_shift.1).max(orig_shift.1),
+            )
+        })
+        .collect();
+
+    // Keep color channels (output_channel_idx < 3) on a shared shift delta so chroma
+    // channels never stop at a coarser level than luma.
+    let color_indices: Vec<usize> = output_channels
+        .iter()
+        .filter_map(|&(buf, chan)| (chan < 3).then_some(buf))
+        .collect();
+    if color_indices.len() > 1 {
+        let mut common_delta = (usize::MAX, usize::MAX);
+        for &idx in &color_indices {
+            if let Some((ox, oy)) = original_info[idx].shift {
+                let (tx, ty) = effective_targets[idx];
+                common_delta.0 = common_delta.0.min(tx.saturating_sub(ox));
+                common_delta.1 = common_delta.1.min(ty.saturating_sub(oy));
+            }
+        }
+        if common_delta != (usize::MAX, usize::MAX) {
+            for &idx in &color_indices {
+                if let Some((ox, oy)) = original_info[idx].shift {
+                    effective_targets[idx] = (ox + common_delta.0, oy + common_delta.1);
+                }
+            }
+        }
+    }
+
     let mut needed: HashSet<usize> = output_channels.iter().map(|&(buffer, _)| buffer).collect();
     let mut aliases = vec![None; buffer_info.len()];
     let mut keep_step = vec![false; transform_steps.len()];
+    let mut channel_targets: Vec<Option<(usize, usize)>> = vec![None; buffer_info.len()];
+    for (idx, &target) in effective_targets.iter().enumerate() {
+        channel_targets[idx] = Some(target);
+    }
 
-    // Transform metadata is stored in forward order: each step's output is consumed
-    // by the next step, and the final image buffers are the first outputs in this list.
+    // Transform metadata is stored in forward order: each step's output is closer to the
+    // final image, and its inputs are closer to the coded bitstream.
     for (step_idx, step) in transform_steps.iter().enumerate() {
         let (_, outputs) = step_io(step);
         if !outputs
@@ -204,40 +268,50 @@ fn prune_squeeze_dependencies(
                 buf_in, buf_out, ..
             } => {
                 let horizontal = matches!(step, TransformStep::HSqueeze { .. });
+                let output = resolve_alias(*buf_out, &aliases);
+                let tshift = channel_targets[output];
                 let residual_info = buffer_info[buf_in[1]].info;
                 let output_info = buffer_info[*buf_out].info;
-                let is_averaged_out = squeeze_residual_is_averaged_out(
-                    residual_info.shift,
-                    output_info.origin_shift,
-                    horizontal,
-                    ds_shift,
-                );
-                let output_is_palette_input = output_info.followed_by_palette;
+                let is_averaged_out =
+                    squeeze_residual_is_averaged_out(residual_info.shift, tshift, horizontal);
 
-                if is_averaged_out && !output_is_palette_input {
-                    let output = resolve_alias(*buf_out, &aliases);
+                if is_averaged_out && !output_info.followed_by_palette {
                     let average = resolve_alias(buf_in[0], &aliases);
                     if output != average {
                         aliases[output] = Some(average);
                         needed.remove(&output);
                         needed.insert(average);
+                        merge_target_shift(&mut channel_targets[average], tshift);
                     }
                 } else {
                     keep_step[step_idx] = true;
-                    needed.insert(resolve_alias(buf_in[0], &aliases));
-                    needed.insert(resolve_alias(buf_in[1], &aliases));
+                    let avg = resolve_alias(buf_in[0], &aliases);
+                    let res = resolve_alias(buf_in[1], &aliases);
+                    needed.insert(avg);
+                    needed.insert(res);
+                    merge_target_shift(&mut channel_targets[avg], tshift);
                 }
             }
-            TransformStep::Rct { buf_in, .. } => {
+            TransformStep::Rct {
+                buf_in, buf_out, ..
+            } => {
                 keep_step[step_idx] = true;
-                needed.extend(buf_in.iter().map(|&buffer| resolve_alias(buffer, &aliases)));
+                for (&inp, &out) in buf_in.iter().zip(buf_out) {
+                    let inp = resolve_alias(inp, &aliases);
+                    let out = resolve_alias(out, &aliases);
+                    needed.insert(inp);
+                    let out_target = channel_targets[out];
+                    merge_target_shift(&mut channel_targets[inp], out_target);
+                }
             }
             TransformStep::Palette { .. } => {
-                // Palette dependencies include predictor history and palette metadata.
-                // The caller conservatively disables this pruning for palette streams.
                 keep_step[step_idx] = true;
                 let (inputs, _) = step_io(step);
-                needed.extend(inputs.into_iter().map(|buffer| resolve_alias(buffer, &aliases)));
+                needed.extend(
+                    inputs
+                        .into_iter()
+                        .map(|buffer| resolve_alias(buffer, &aliases)),
+                );
             }
             TransformStep::Output { .. } => unreachable!(),
         }
@@ -251,28 +325,46 @@ fn prune_squeeze_dependencies(
         }
     }
 
-    // Metadata must be propagated through the retained inverse transforms before
-    // checking the result: a kept unsqueeze can bring a channel back to the requested
-    // grid even when its output buffer's pre-transform metadata is still full-sized.
     for step in retained_steps.iter().rev() {
         update_output_info(buffer_info, step);
     }
 
-    // A squeeze can be bypassed only when the resulting average inputs form the
-    // requested grid for every output channel. Checking only the residual's split
-    // axis is insufficient: independently shifted chroma/extra channels could then
-    // be left at a different resolution and produce blurred or desaturated output.
-    let all_channels_match_requested_grid = output_channels.iter().all(|&(buffer, _)| {
-        let source = original_info[buffer];
-        let candidate = buffer_info[resolve_alias(buffer, &aliases)].info;
-        channel_matches_downsampled_grid(source, candidate, ds_shift)
+    let rct_inputs_match = retained_steps.iter().all(|step| match step {
+        TransformStep::Rct { buf_in, .. } => {
+            let first = buffer_info[buf_in[0]].info;
+            buf_in[1..].iter().all(|&b| {
+                let info = buffer_info[b].info;
+                info.size == first.size && info.shift == first.shift
+            })
+        }
+        _ => true,
     });
 
-    if !all_channels_match_requested_grid {
-        // There is no common native average grid for all channels at this output
-        // size. Restore the metadata and keep only the inverse transforms required
-        // to reconstruct the full image; do not leave a subset of channels on a
-        // different average level.
+    let all_channels_valid = rct_inputs_match
+        && output_channels.iter().all(|&(buffer, _)| {
+            let orig = original_info[buffer];
+            let cand = buffer_info[resolve_alias(buffer, &aliases)].info;
+            let eff_target = effective_targets[buffer];
+            let max_target = target_shifts[buffer];
+            let (Some((ox, oy)), Some((cx, cy))) = (orig.shift, cand.shift) else {
+                return false;
+            };
+            if cx < ox || cy < oy || cx > max_target.0 || cy > max_target.1 {
+                return false;
+            }
+            let expected_size = (
+                orig.size.0.div_ceil(1usize << (cx - ox)),
+                orig.size.1.div_ceil(1usize << (cy - oy)),
+            );
+            if cand.size != expected_size {
+                return false;
+            }
+            // If any squeeze was pruned on this channel, ensure it landed on its exact
+            // effective target grid rather than leaving a partial mismatch.
+            (cx, cy) == (ox, oy) || (cx, cy) == eff_target
+        });
+
+    if !all_channels_valid {
         for (info, original) in buffer_info.iter_mut().zip(&original_info) {
             info.info = *original;
         }
@@ -302,9 +394,6 @@ fn prune_squeeze_dependencies(
         }
     }
 
-    // Redirect output markers only after deciding whether the complete image can use
-    // the native average grid. If it cannot, aliases have been reset and every output
-    // channel continues through its required inverse-transform chain.
     for (buffer, _) in &output_channels {
         buffer_info[*buffer].info.output_channel_idx = None;
     }
@@ -432,7 +521,6 @@ pub(super) fn meta_apply_single_transform(
                     let new_0 = ChannelInfo {
                         output_channel_idx: None,
                         shift: new_shift,
-                        origin_shift: chan.origin_shift,
                         size: new_size_0,
                         bit_depth: chan.bit_depth,
                         followed_by_palette: chan.followed_by_palette,
@@ -444,7 +532,6 @@ pub(super) fn meta_apply_single_transform(
                     let new_1 = ChannelInfo {
                         output_channel_idx: None,
                         shift: new_shift,
-                        origin_shift: chan.origin_shift,
                         size: new_size_1,
                         bit_depth: chan.bit_depth,
                         followed_by_palette: chan.followed_by_palette,
@@ -506,7 +593,6 @@ pub(super) fn meta_apply_single_transform(
             let pchan_info = ChannelInfo {
                 output_channel_idx: None,
                 shift: None,
-                origin_shift: None,
                 size: (num_colors + num_deltas, num_channels),
                 bit_depth,
                 followed_by_palette: false,
@@ -550,15 +636,21 @@ pub(super) fn meta_apply_single_transform(
     Ok(())
 }
 
+pub(crate) struct MetaApplyResult {
+    pub buffer_info: Vec<ModularBufferInfo>,
+    pub transform_steps: Vec<TransformStep>,
+    pub needed_buffers: Option<HashSet<usize>>,
+}
+
 #[instrument(level = "trace", ret)]
-pub fn meta_apply_transforms(
+pub(crate) fn meta_apply_transforms(
     channels: &[ChannelInfo],
     header: &headers::modular::GroupHeader,
     max_palette_samples: usize,
     storage: ModularStorage,
     level5_limits: bool,
-    ds_shift: usize,
-) -> Result<(Vec<ModularBufferInfo>, Vec<TransformStep>, Option<HashSet<usize>>)> {
+    target_shifts: Option<&[(usize, usize)]>,
+) -> Result<MetaApplyResult> {
     let max_transforms = max_modular_transforms(level5_limits);
     if header.transforms.len() > max_transforms {
         return Err(Error::level_limit(
@@ -578,6 +670,7 @@ pub fn meta_apply_transforms(
         ));
     }
 
+    let channels_count = channels.len();
     let mut buffer_info = vec![];
     let mut transform_steps = vec![];
     // (buffer id, channel info)
@@ -639,11 +732,23 @@ pub fn meta_apply_transforms(
 
     // All the channels left over at the end of applying transforms are the channels that are
     // actually coded.
-    let needed_buffers = if ds_shift > 0
-        && header.transforms.iter().any(|transform| transform.id == TransformId::Squeeze)
-        && !header.transforms.iter().any(|transform| transform.id == TransformId::Palette)
+    let needed_buffers = if let Some(target_shifts) = target_shifts
+        && target_shifts.len() == channels_count
+        && target_shifts
+            .iter()
+            .zip(&buffer_info[..channels_count])
+            .any(|(&(tx, ty), bi)| bi.info.shift.is_some_and(|(ox, oy)| tx > ox || ty > oy))
+        && header
+            .transforms
+            .iter()
+            .any(|transform| transform.id == TransformId::Squeeze)
+        && !header
+            .transforms
+            .iter()
+            .any(|transform| transform.id == TransformId::Palette)
     {
-        let (steps, needed) = prune_squeeze_dependencies(&mut buffer_info, transform_steps, ds_shift);
+        let (steps, needed) =
+            prune_squeeze_dependencies(&mut buffer_info, transform_steps, target_shifts);
         transform_steps = steps;
         Some(needed)
     } else {
@@ -659,7 +764,11 @@ pub fn meta_apply_transforms(
         trace!("Transform step {i}: {transform:?}");
     }
 
-    Ok((buffer_info, transform_steps, needed_buffers))
+    Ok(MetaApplyResult {
+        buffer_info,
+        transform_steps,
+        needed_buffers,
+    })
 }
 
 #[instrument(level = "trace", skip_all, ret, err)]
@@ -1117,79 +1226,32 @@ pub fn make_grids(
 
 #[cfg(test)]
 mod squeeze_skip_tests {
-    use super::{channel_matches_downsampled_grid, squeeze_residual_is_averaged_out};
-    use crate::frame::modular::ChannelInfo;
-    use crate::headers::bit_depth::BitDepth;
-
-    fn channel(
-        size: (usize, usize),
-        shift: (usize, usize),
-        origin_shift: (usize, usize),
-    ) -> ChannelInfo {
-        ChannelInfo {
-            output_channel_idx: None,
-            size,
-            shift: Some(shift),
-            origin_shift: Some(origin_shift),
-            bit_depth: BitDepth::integer_samples(8),
-            followed_by_palette: false,
-        }
-    }
+    use super::squeeze_residual_is_averaged_out;
 
     #[test]
-    fn squeeze_average_must_match_requested_grid_for_every_channel() {
-        let luma = channel((128, 64), (0, 0), (0, 0));
-        let luma_avg = channel((32, 16), (2, 2), (0, 0));
-        assert!(channel_matches_downsampled_grid(luma, luma_avg, 2));
-
-        let chroma = channel((64, 32), (1, 1), (1, 1));
-        let chroma_avg = channel((16, 8), (3, 3), (1, 1));
-        assert!(channel_matches_downsampled_grid(chroma, chroma_avg, 2));
-
-        // A single chroma channel at half the required width/height must prevent
-        // direct-average output for the whole image.
-        let undersized_chroma_avg = channel((8, 8), (4, 3), (1, 1));
-        assert!(!channel_matches_downsampled_grid(
-            chroma,
-            undersized_chroma_avg,
-            2,
-        ));
-
-        // An average that has not reached the requested grid is not a direct output.
-        let undersized_luma_avg = channel((64, 32), (1, 1), (0, 0));
-        assert!(!channel_matches_downsampled_grid(luma, undersized_luma_avg, 2));
-    }
-
-    #[test]
-    fn squeeze_skip_uses_the_split_axis_and_original_channel_grid() {
-        // A 4:2:0 channel starts one sample-grid level coarser than luma.
-        // Its first horizontal squeeze residual is therefore at shift 2.
+    fn squeeze_skip_respects_split_axis_and_per_channel_target() {
+        // Channel starts at 4:2:0 (1, 1) with target (2, 2) -> shift 2 is averaged out.
         assert!(squeeze_residual_is_averaged_out(
             Some((2, 3)),
-            Some((1, 1)),
+            Some((2, 2)),
             true,
-            1,
         ));
-        // The vertical decision must use the vertical shift, not min(h, v).
         assert!(squeeze_residual_is_averaged_out(
             Some((3, 2)),
-            Some((1, 1)),
+            Some((2, 2)),
             false,
-            1,
         ));
-        // At the unshifted grid, that same chroma residual is still required.
+        // Upsampled extra channel (origin (3, 3), target (3, 3)): shift 4 must NOT be skipped.
         assert!(!squeeze_residual_is_averaged_out(
-            Some((2, 1)),
-            Some((1, 1)),
+            Some((4, 3)),
+            Some((3, 3)),
             true,
-            0,
         ));
-        // A deeper residual must remain when the requested output has not reached it.
+        // Deeper residual beyond target must remain.
         assert!(!squeeze_residual_is_averaged_out(
             Some((3, 1)),
-            Some((1, 1)),
+            Some((2, 2)),
             true,
-            1,
         ));
     }
 }

@@ -203,8 +203,7 @@ impl Frame {
         frame_counters: (usize, usize),
         buffer_recycler: Arc<BufferRecycler>,
     ) -> Result<Box<Self>> {
-        decoder_state.lf_preview_is_final = false;
-        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level > 0 {
+        if frame_header.frame_type == FrameType::LFFrame && frame_header.lf_level == 1 {
             decoder_state.lf_frame_was_rendered = false;
         }
         let image_metadata = &decoder_state.file_header.image_metadata;
@@ -213,42 +212,51 @@ impl Frame {
             && image_metadata.color_encoding.color_space == ColorSpace::Gray;
         let color_channels = if is_gray { 1 } else { 3 };
         let size_blocks = frame_header.size_blocks();
+        let direct_lf_ds = Self::direct_lf_frame_shift(&frame_header, &decoder_state);
+        let lf_frame_ds_shift = direct_lf_ds.unwrap_or(0) as usize;
+        let lf_frame_data_source_shift = 3 * frame_header.lf_level as usize + lf_frame_ds_shift;
+
+        let mut passthrough_lf_frame = false;
         let lf_image = if frame_header.has_lf_frame() {
-            let metadata = &decoder_state.file_header.image_metadata;
-            let can_use_downsampled_lf = frame_header.encoding == Encoding::VarDCT
-                && metadata.xyb_encoded
-                && metadata.extra_channel_info.is_empty()
-                && frame_header.num_extra_channels == 0
-                && !frame_header.needs_blending()
-                && !frame_header.can_be_referenced
-                && !frame_header.has_patches()
-                && !frame_header.has_splines()
-                && !frame_header.has_noise()
-                && frame_header.upsampling == 1;
-            let mut slot = frame_header.lf_level as usize;
-            let mut valid_lf_frame = false;
-            while slot < decoder_state.lf_frames.len() {
-                if let Some(lf) = decoder_state.lf_frames[slot].as_ref() {
-                    let source_shift = decoder_state.lf_frame_source_shifts[slot] as u32;
-                    let usable_at_output_resolution = can_use_downsampled_lf
-                        && source_shift <= decoder_state.output_downsampling_shift;
-                    let dimensions_match = !decoder_state.lf_frame_is_lf_image[slot]
-                        && lf.iter().all(|ch| {
-                            ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1
-                        });
-                    if usable_at_output_resolution || dimensions_match {
-                        valid_lf_frame = true;
-                    } else {
-                        break;
-                    }
-                }
-                if !decoder_state.lf_frame_uses_next_level[slot] {
-                    break;
-                }
-                slot += 1;
-            }
-            if !valid_lf_frame {
+            let slot = frame_header.lf_level as usize;
+            let Some(lf) = decoder_state.lf_frames[slot].as_ref() else {
                 return Err(Error::NoLfFrame(frame_header.lf_level));
+            };
+            let stored_shift = decoder_state.lf_frame_source_shifts[slot] as u32;
+            let native_shift = 3 * (frame_header.lf_level + 1);
+            let valid = if stored_shift == native_shift {
+                lf.iter()
+                    .all(|ch| ch.size().0 >= size_blocks.0 && ch.size().1 >= size_blocks.1)
+            } else {
+                let rel_shift = stored_shift.saturating_sub(3 * frame_header.lf_level);
+                let expected_size = (
+                    frame_header.size_upsampled().0.shrc(rel_shift),
+                    frame_header.size_upsampled().1.shrc(rel_shift),
+                );
+                let target_shift = if direct_lf_ds.is_some() {
+                    lf_frame_data_source_shift as u32
+                } else {
+                    decoder_state.output_downsampling_shift
+                };
+                let can_use_downsampled = frame_header.encoding == Encoding::VarDCT
+                    && stored_shift <= target_shift
+                    && (direct_lf_ds.is_some() || !frame_header.needs_full_resolution_save())
+                    && !frame_header
+                        .needs_full_resolution_blending(decoder_state.extra_channel_info());
+                can_use_downsampled
+                    && lf
+                        .iter()
+                        .all(|ch| ch.size().0 >= expected_size.0 && ch.size().1 >= expected_size.1)
+            };
+            if !valid {
+                return Err(Error::NoLfFrame(frame_header.lf_level));
+            }
+            if direct_lf_ds.is_some()
+                && frame_header.encoding == Encoding::VarDCT
+                && frame_header.is444()
+                && stored_shift as usize == lf_frame_data_source_shift
+            {
+                passthrough_lf_frame = true;
             }
             None
         } else if frame_header.encoding == Encoding::VarDCT {
@@ -260,22 +268,9 @@ impl Frame {
         } else {
             None
         };
-        let size_color_tiles = (size_blocks.0.div_ceil(8), size_blocks.1.div_ceil(8));
-        let hf_meta = if frame_header.encoding == Encoding::VarDCT {
-            Some(HfMetadata {
-                ytox_map: Image::new(size_color_tiles)?,
-                ytob_map: Image::new(size_color_tiles)?,
-                raw_quant_map: Image::new(size_blocks)?,
-                transform_map: Image::new_with_value(
-                    size_blocks,
-                    HfTransformType::INVALID_TRANSFORM,
-                )?,
-                epf_map: Image::new(size_blocks)?,
-                quant_lf: Image::new(size_blocks)?,
-            })
-        } else {
-            None
-        };
+        // Allocate `hf_meta` lazily in `ensure_hf_meta` so downsampled decodes that only need
+        // the LF representation avoid allocating per-block HF metadata arrays.
+        let hf_meta = None;
 
         let reference_frame_data = if frame_header.can_be_referenced {
             let image_size = decoder_state.file_header.codestream_image_size();
@@ -301,30 +296,12 @@ impl Frame {
             None
         };
 
-        let lf_frame_ds_shift = if frame_header.frame_type == FrameType::LFFrame
-            && frame_header.lf_level > 0
-            && !frame_header.is_visible()
-            && frame_header.upsampling == 1
-            && frame_header.num_extra_channels == 0
-            && !frame_header.needs_blending()
-            && !frame_header.needs_extend(decoder_state.file_header.codestream_image_size())
-            && !frame_header.has_patches()
-            && !frame_header.has_splines()
-            && !frame_header.has_noise()
-            && !frame_header.can_be_referenced
-            && decoder_state.file_header.image_metadata.xyb_encoded
-            && decoder_state.file_header.image_metadata.extra_channel_info.is_empty()
-        {
-            (decoder_state.output_downsampling_shift as usize)
-                .saturating_sub(3 * frame_header.lf_level as usize)
-        } else {
-            0
-        };
-        let lf_frame_data_source_shift =
-            3 * frame_header.lf_level as usize + lf_frame_ds_shift;
-        let lf_frame_data = if frame_header.lf_level != 0 {
+        let lf_frame_data = if frame_header.lf_level != 0 && !passthrough_lf_frame {
             let size = frame_header.size_upsampled();
-            let size = (size.0.shrc(lf_frame_ds_shift), size.1.shrc(lf_frame_ds_shift));
+            let size = (
+                size.0.shrc(lf_frame_ds_shift),
+                size.1.shrc(lf_frame_ds_shift),
+            );
             Some(
                 (0..3)
                     .map(|_| Image::new(size))
@@ -355,6 +332,7 @@ impl Frame {
             reference_frame_data,
             lf_frame_data,
             lf_frame_data_source_shift,
+            passthrough_lf_frame,
             section0_render_up_to_date: false,
             lf_finalized: false,
             patches: Arc::new(SharedSnapshot::new(PatchesDictionary::new(
@@ -370,10 +348,26 @@ impl Frame {
             dirty_lf_groups: BTreeSet::new(),
             buffer_recycler,
             lf_preview_dirty_groups: BTreeSet::new(),
-            lf_preview_replaces_vardct: false,
-            lf_preview_source_is_lf_image: false,
-            lf_preview_source_uses_next_lf_frame: false,
         }))
+    }
+
+    pub fn ensure_hf_meta(&mut self) -> Result<()> {
+        if self.header.encoding == Encoding::VarDCT && self.hf_meta.is_none() {
+            let size_blocks = self.header.size_blocks();
+            let size_color_tiles = (size_blocks.0.div_ceil(8), size_blocks.1.div_ceil(8));
+            self.hf_meta = Some(HfMetadata {
+                ytox_map: Image::new(size_color_tiles)?,
+                ytob_map: Image::new(size_color_tiles)?,
+                raw_quant_map: Image::new(size_blocks)?,
+                transform_map: Image::new_with_value(
+                    size_blocks,
+                    HfTransformType::INVALID_TRANSFORM,
+                )?,
+                epf_map: Image::new(size_blocks)?,
+                quant_lf: Image::new(size_blocks)?,
+            });
+        }
+        Ok(())
     }
 
     pub fn allow_rendering_before_last_pass(&self) -> bool {
@@ -387,7 +381,7 @@ impl Frame {
 
         self.header.frame_type == FrameType::RegularFrame
             || (self.header.frame_type == FrameType::LFFrame
-                && self.header.lf_level > 0
+                && self.header.lf_level == 1
                 // TODO(veluca): this should probably be "there is no alpha".
                 && self.header.num_extra_channels == 0)
     }
@@ -508,17 +502,42 @@ impl Frame {
                 None
             };
 
-            let ds_shift = self.downsampling_shift_for_current_frame();
+            let modular_color_channels = self.modular_color_channels();
+            let target_shifts = if self.render_pipeline.is_some()
+                && self.downsampling_shift_for_current_frame() > 0
+            {
+                let upsampling_shift = self.header.upsampling.ilog2() as usize;
+                let mut shifts =
+                    Vec::with_capacity(modular_color_channels + self.header.ec_upsampling.len());
+                for c in 0..modular_color_channels {
+                    let expected = self.expected_input_shift(c);
+                    shifts.push((
+                        expected.0.saturating_sub(upsampling_shift),
+                        expected.1.saturating_sub(upsampling_shift),
+                    ));
+                }
+                for idx in 0..self.header.ec_upsampling.len() {
+                    let expected = self.expected_input_shift(3 + idx);
+                    shifts.push((
+                        expected.0.saturating_sub(upsampling_shift),
+                        expected.1.saturating_sub(upsampling_shift),
+                    ));
+                }
+                Some(shifts)
+            } else {
+                None
+            };
+
             let modular_global = FullModularImage::read(
                 &self.header,
                 &self.decoder_state.file_header.image_metadata,
-                self.modular_color_channels(),
+                modular_color_channels,
                 br,
                 self.buffer_recycler.clone(),
                 self.decoder_state.sample_limit,
                 self.decoder_state.modular_storage(),
                 self.decoder_state.level5_limits,
-                ds_shift,
+                target_shifts.as_deref(),
             )?;
 
             // Ensure that, if we call this function again, we resume from just after
@@ -536,6 +555,16 @@ impl Frame {
             });
         }
 
+        // Only stop reading section 0 early when nothing else will be read from the same BitReader.
+        let allow_early_stop = self.header.num_toc_entries() > 1
+            || (self.header.encoding == Encoding::Modular
+                && !allow_partial
+                && self.lf_global.as_ref().is_some_and(|lfg| {
+                    lfg.modular_global.lf_section_is_empty()
+                        && (0..self.header.passes.num_passes as usize)
+                            .all(|p| lfg.modular_global.hf_pass_is_empty(p))
+                }));
+
         let lf_global = self.lf_global.as_mut().unwrap();
 
         if lf_global.modular_global.read_section0(
@@ -543,6 +572,7 @@ impl Frame {
             &lf_global.tree,
             br,
             allow_partial,
+            allow_early_stop,
         )? {
             // Request a global re-render.
             self.section0_render_up_to_date = false;
@@ -551,6 +581,7 @@ impl Frame {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_lf_group(
         header: &FrameHeader,
         decoder_state: &DecoderState,
@@ -560,6 +591,7 @@ impl Frame {
         lf_splitter: Option<&LfImageSplitter>,
         hf_meta_splitter: Option<&HfMetaSplitter>,
         need_hf_meta: bool,
+        allow_modular_lf_early_stop: bool,
     ) -> Result<()> {
         debug!(section_size = br.total_bits_available());
         let r = header.lf_group_rect(group);
@@ -571,13 +603,14 @@ impl Frame {
         if header.encoding == Encoding::VarDCT && !header.has_lf_frame() {
             info!("decoding VarDCT LF with group id {}", group);
             let splitter_lf = lf_splitter.as_ref().unwrap();
-            let splitter_hf = hf_meta_splitter.as_ref().unwrap();
             let mut lf_views = [
                 splitter_lf.borrow_rect(0, r),
                 splitter_lf.borrow_rect(1, r),
                 splitter_lf.borrow_rect(2, r),
             ];
-            let mut quant_lf_view = splitter_hf.quant_lf.borrow_typed_rect::<u8>(r);
+            let mut quant_lf_view = hf_meta_splitter
+                .as_ref()
+                .map(|splitter_hf| splitter_hf.quant_lf.borrow_typed_rect::<u8>(r));
             decode_vardct_lf(
                 group,
                 header,
@@ -588,7 +621,7 @@ impl Frame {
                 &lf_global.lf_quant,
                 lf_global.block_context_map.as_ref().unwrap(),
                 &mut lf_views,
-                &mut quant_lf_view,
+                quant_lf_view.as_mut(),
                 br,
                 decoder_state.modular_storage(),
                 lf_global.modular_global.recycler(),
@@ -601,6 +634,7 @@ impl Frame {
             header,
             &lf_global.tree,
             br,
+            allow_modular_lf_early_stop,
             None,
         )?;
         if header.encoding == Encoding::VarDCT && need_hf_meta {
@@ -635,21 +669,27 @@ impl Frame {
     }
 
     #[instrument(level = "debug", skip_all)]
-    pub fn decode_hf_global(&mut self, br: &mut BitReader) -> Result<()> {
+    pub fn decode_hf_global(
+        &mut self,
+        br: &mut BitReader,
+        num_passes_to_decode: usize,
+    ) -> Result<()> {
         debug!(section_size = br.total_bits_available());
         if self.header.encoding == Encoding::VarDCT {
+            let num_passes_to_decode =
+                num_passes_to_decode.min(self.header.passes.num_passes as usize);
             let lf_global = self.lf_global.as_mut().unwrap();
             let dequant_matrices = DequantMatrices::decode(&self.header, lf_global, br)?;
             let block_context_map = lf_global.block_context_map.as_mut().unwrap();
             let num_histo_bits = self.header.num_groups().ceil_log2();
             let num_histograms: u32 = br.read(num_histo_bits)? as u32 + 1;
             info!(
-                "Processing HFGlobal section with {} passes and {} histograms",
-                self.header.passes.num_passes, num_histograms
+                "Processing HFGlobal section with {}/{} passes and {} histograms",
+                num_passes_to_decode, self.header.passes.num_passes, num_histograms
             );
             let mut passes: Vec<PassState> = vec![];
             #[allow(unused_variables)]
-            for i in 0..self.header.passes.num_passes as usize {
+            for i in 0..num_passes_to_decode {
                 let used_orders = match br.read(2)? {
                     0 => 0x5f,
                     1 => 0x13,
@@ -811,6 +851,68 @@ impl Frame {
         Ok(())
     }
 
+    fn render_lf_group_direct(
+        &self,
+        group: usize,
+        complete: bool,
+        lf_image: &[Image<f32>; 3],
+        buffer_splitter: &BufferSplitter,
+    ) -> Result<()> {
+        let lf_shifts = self.lf_image_channel_shifts();
+        let is_lf_group_strided = !self.header.has_lf_frame();
+        let group_dim = self.header.group_dim();
+        let upsampling_shift = self.header.upsampling.ilog2() as usize;
+        let group_shift = self.header.log_group_dim() + upsampling_shift;
+        let size = self.header.size_upsampled();
+        let width_groups = self.header.size_groups().0;
+        let gx = group % width_groups;
+        let gy = group / width_groups;
+
+        for c in 0..3 {
+            if !self.is_channel_used(c) {
+                continue;
+            }
+            let (dx, dy) = lf_shifts[c];
+            let group_origin_x = (gx << group_shift) >> dx;
+            let group_origin_y = (gy << group_shift) >> dy;
+            let valid_w = (size.0 - (gx << group_shift))
+                .min(1 << group_shift)
+                .shrc(dx);
+            let valid_h = (size.1 - (gy << group_shift))
+                .min(1 << group_shift)
+                .shrc(dy);
+            let buf_w = (1usize << group_shift)
+                .min(size.0)
+                .shrc(dx)
+                .next_multiple_of(16);
+            let buf_h = (1usize << group_shift)
+                .min(size.1)
+                .shrc(dy)
+                .next_multiple_of(16);
+            let mut out = self.buffer_recycler.get_buffer::<f32>((buf_w, buf_h))?;
+
+            let (src_x0, src_y0) = if is_lf_group_strided {
+                let lfg_dim_x = group_dim >> self.header.hshift(c);
+                let lfg_dim_y = group_dim >> self.header.vshift(c);
+                (
+                    (group_origin_x / lfg_dim_x) * group_dim + (group_origin_x % lfg_dim_x),
+                    (group_origin_y / lfg_dim_y) * group_dim + (group_origin_y % lfg_dim_y),
+                )
+            } else {
+                (group_origin_x, group_origin_y)
+            };
+
+            let src = &lf_image[c];
+            for y in 0..valid_h {
+                let src_row = src.row(src_y0 + y);
+                out.row_mut(y)[..valid_w].copy_from_slice(&src_row[src_x0..src_x0 + valid_w]);
+            }
+
+            self.set_render_input(c, group, complete, (dx, dy), out, buffer_splitter)?;
+        }
+        Ok(())
+    }
+
     #[instrument(level = "debug", skip(self, passes, buffer_splitter))]
     pub fn decode_and_render_varct_and_noise(
         &self,
@@ -819,13 +921,6 @@ impl Frame {
         buffer_splitter: &BufferSplitter,
         force_render: bool,
     ) -> Result<()> {
-        // A direct LF preview is already sufficient for the requested resolution. In
-        // particular, do not reconstruct the VarDCT HF chain merely because modular
-        // data remains to be decoded in the same pass sections.
-        if self.decoder_state.lf_preview_is_final || self.lf_preview_replaces_vardct {
-            return Ok(());
-        }
-
         // Group was fully rendered already, nothing to do.
         if self.group_status.final_vardct_render_done.contains(&group) {
             return Ok(());
@@ -859,6 +954,22 @@ impl Frame {
             return Ok(());
         }
 
+        let lf_image: &[Image<f32>; 3] = if self.header.has_lf_frame() {
+            self.decoder_state.lf_frames[self.header.lf_level as usize]
+                .as_ref()
+                .unwrap()
+        } else {
+            self.lf_image.as_ref().unwrap()
+        };
+
+        let lf_only = (self.group_status.channel_status[group][0] == DataStatus::Zero
+            || self.max_needed_vardct_passes() == 0)
+            && render_vardct;
+        if lf_only && self.can_use_direct_lf_image() {
+            info!("Direct LF render for group {group}");
+            return self.render_lf_group_direct(group, complete, lf_image, buffer_splitter);
+        }
+
         let lf_global = self.lf_global.as_ref().unwrap();
         let upsampling_shift = self.header.upsampling.ilog2() as usize;
         let decoded_shifts: [_; 3] = std::array::from_fn(|c| {
@@ -886,21 +997,9 @@ impl Frame {
         } else {
             None
         };
-        let hf_meta = self.hf_meta.as_ref().unwrap();
-
-        let lf_image: &[Image<f32>; 3] = if self.header.has_lf_frame() {
-            self.decoder_state.lf_frames[self.header.lf_level as usize]
-                .as_ref()
-                .unwrap()
-        } else {
-            self.lf_image.as_ref().unwrap()
-        };
 
         let mut vardct_buffers = self.buffer_recycler.vardct_buffers.get();
-        if (self.group_status.channel_status[group][0] == DataStatus::Zero
-            || self.max_needed_vardct_passes() == 0)
-            && render_vardct
-        {
+        if lf_only {
             info!("Upsampling LF for group {group}");
             upsample_lf_group(
                 group,
@@ -914,6 +1013,7 @@ impl Frame {
             info!("Decoding VarDCT group {group}");
             vardct_buffers.ensure_allocated()?;
             let hf_global = self.hf_global.as_ref().unwrap();
+            let hf_meta = self.hf_meta.as_ref().unwrap();
             decode_vardct_group(
                 group,
                 passes,
@@ -931,6 +1031,10 @@ impl Frame {
                 &mut pixels,
                 &mut vardct_buffers,
             )?;
+            if complete && !hf_global.hf_coefficients.is_empty() {
+                let mut guard = hf_global.hf_coefficients[group].try_lock().unwrap();
+                *guard = Vec::new();
+            }
         }
 
         if let Some(pixels) = pixels {
@@ -954,21 +1058,7 @@ impl Frame {
             assert!(force_render || self.max_needed_passes() == 0);
         }
 
-        let vardct_pass_count = if self.header.encoding == Encoding::VarDCT {
-            let needed = self.max_needed_vardct_passes();
-            passes
-                .iter()
-                .position(|(pass, _)| *pass >= needed)
-                .unwrap_or(passes.len())
-        } else {
-            passes.len()
-        };
-        self.decode_and_render_varct_and_noise(
-            group,
-            &mut passes[..vardct_pass_count],
-            buffer_splitter,
-            force_render,
-        )?;
+        self.decode_and_render_varct_and_noise(group, passes, buffer_splitter, force_render)?;
 
         let lf_global = self.lf_global.as_ref().unwrap();
         let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
@@ -988,6 +1078,7 @@ impl Frame {
                 &self.header,
                 &lf_global.tree,
                 br,
+                true,
                 Some(&pass_to_pipeline),
             )?;
         }
